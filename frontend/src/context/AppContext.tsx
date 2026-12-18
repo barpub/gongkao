@@ -1,0 +1,199 @@
+import React, { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react';
+import {
+  api,
+  getAuthToken,
+  setAuthToken,
+  setUnauthorizedHandler,
+  subscribeShareEvents,
+} from '../services/api';
+import type { ShareUpdatedEvent, UserProfile } from '../types';
+
+type ShareListener = (ev: ShareUpdatedEvent) => void;
+type ReconnectListener = () => void;
+
+interface AppContextValue {
+  user: UserProfile | null;
+  isLoggedIn: boolean;
+  isAdmin: boolean;
+  sseConnected: boolean;
+  wrongCount: number;
+  subscribeShareUpdates: (listener: ShareListener) => () => void;
+  subscribeSseReconnect: (listener: ReconnectListener) => () => void;
+  refreshWrongCount: () => Promise<void>;
+  refreshUser: () => Promise<void>;
+  loginWithCode: (phone: string, code: string) => Promise<void>;
+  logout: () => Promise<void>;
+  updateUserProfile: (payload: Partial<Pick<UserProfile, 'nickname' | 'examGoal' | 'autoSync'>>) => Promise<void>;
+  showToast: (msg: string) => void;
+  openLoginModal: () => void;
+  closeLoginModal: () => void;
+  loginModalOpen: boolean;
+}
+
+const AppContext = createContext<AppContextValue | null>(null);
+
+export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [user, setUser] = useState<UserProfile | null>(null);
+  const [isAdmin, setIsAdmin] = useState(false);
+  const [sseConnected, setSseConnected] = useState(false);
+  const [wrongCount, setWrongCount] = useState(0);
+  const [toastMsg, setToastMsg] = useState<string | null>(null);
+  const [loginModalOpen, setLoginModalOpen] = useState(false);
+
+  const shareListenersRef = useRef<Set<ShareListener>>(new Set());
+  const reconnectListenersRef = useRef<Set<ReconnectListener>>(new Set());
+
+  const showToast = useCallback((msg: string) => {
+    setToastMsg(msg);
+  }, []);
+
+  useEffect(() => {
+    if (!toastMsg) return;
+    const t = window.setTimeout(() => setToastMsg(null), 2800);
+    return () => window.clearTimeout(t);
+  }, [toastMsg]);
+
+  const refreshWrongCount = useCallback(async () => {
+    try {
+      const { stats } = await api.listWrongbook();
+      setWrongCount(Math.max(0, stats.total - stats.mastered));
+    } catch {
+      setWrongCount(0);
+    }
+  }, []);
+
+  const refreshUser = useCallback(async () => {
+    if (!getAuthToken()) {
+      setUser(null);
+      setIsAdmin(false);
+      return;
+    }
+    try {
+      const { user: u, isAdmin: adminFlag } = await api.getMe();
+      setUser(u);
+      setIsAdmin(Boolean(adminFlag));
+    } catch {
+      setUser(null);
+      setIsAdmin(false);
+    }
+  }, []);
+
+  // Global 401 handler: clear stale session state cleanly.
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setUser(null);
+      setIsAdmin(false);
+      void refreshWrongCount();
+      showToast('登录状态已过期，请重新登录');
+    });
+    return () => setUnauthorizedHandler(null);
+  }, [refreshWrongCount, showToast]);
+
+  useEffect(() => {
+    void refreshUser();
+    void refreshWrongCount();
+  }, [refreshUser, refreshWrongCount]);
+
+  // C1 + H5 + M3: Pub-sub delivery so every share_updated event fires once without re-trigger loops.
+  useEffect(() => {
+    return subscribeShareEvents(
+      (ev) => {
+        showToast(`网盘分享已实时更新：${ev.changeSummary}`);
+        for (const listener of shareListenersRef.current) {
+          listener(ev);
+        }
+      },
+      (connected) => setSseConnected(connected),
+      () => {
+        for (const listener of reconnectListenersRef.current) {
+          listener();
+        }
+      }
+    );
+  }, [showToast]);
+
+  const subscribeShareUpdates = useCallback((listener: ShareListener) => {
+    shareListenersRef.current.add(listener);
+    return () => {
+      shareListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const subscribeSseReconnect = useCallback((listener: ReconnectListener) => {
+    reconnectListenersRef.current.add(listener);
+    return () => {
+      reconnectListenersRef.current.delete(listener);
+    };
+  }, []);
+
+  const loginWithCode = useCallback(
+    async (phone: string, code: string) => {
+      const { token, user: loggedUser, isAdmin: adminFlag } = await api.login(phone, code);
+      setAuthToken(token);
+      setUser(loggedUser);
+      setIsAdmin(Boolean(adminFlag));
+      setLoginModalOpen(false);
+      await refreshWrongCount();
+      showToast('登录成功，已同步你的观看记录与考公笔记');
+    },
+    [refreshWrongCount, showToast]
+  );
+
+  const logout = useCallback(async () => {
+    try {
+      if (getAuthToken()) await api.logout();
+    } catch {
+      // ignore network error on logout
+    }
+    setAuthToken(null);
+    setUser(null);
+    setIsAdmin(false);
+    await refreshWrongCount();
+    showToast('已退出登录');
+  }, [refreshWrongCount, showToast]);
+
+  const updateUserProfile = useCallback(
+    async (payload: Partial<Pick<UserProfile, 'nickname' | 'examGoal' | 'autoSync'>>) => {
+      const { user: updated } = await api.updateProfile(payload);
+      setUser(updated);
+      showToast('个人资料已保存');
+    },
+    [showToast]
+  );
+
+  return (
+    <AppContext.Provider
+      value={{
+        user,
+        isLoggedIn: Boolean(user),
+        isAdmin,
+        sseConnected,
+        wrongCount,
+        subscribeShareUpdates,
+        subscribeSseReconnect,
+        refreshWrongCount,
+        refreshUser,
+        loginWithCode,
+        logout,
+        updateUserProfile,
+        showToast,
+        openLoginModal: () => setLoginModalOpen(true),
+        closeLoginModal: () => setLoginModalOpen(false),
+        loginModalOpen,
+      }}
+    >
+      {children}
+      {toastMsg && (
+        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2 rounded-full bg-[#18191C] text-white text-xs font-medium shadow-xl border border-white/10">
+          {toastMsg}
+        </div>
+      )}
+    </AppContext.Provider>
+  );
+};
+
+export function useApp() {
+  const ctx = useContext(AppContext);
+  if (!ctx) throw new Error('useApp must be used inside AppProvider');
+  return ctx;
+}

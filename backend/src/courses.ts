@@ -1,0 +1,844 @@
+import { Router } from 'express';
+import type { Adapters } from './adapters/index.js';
+import { parseShareUrl } from './adapters/share.js';
+import { buildAnalyticsSummary } from './analytics.js';
+import { account } from './auth.js';
+import { pollBaiduQrLogin, startBaiduQrLogin } from './baidu-qr.js';
+import { handoutMeta } from './catalog.js';
+import type { RuntimeCloudConfig } from './cloud-config.js';
+import type { EmbeddedOpenlist } from './embedded-openlist.js';
+import { ApiError, byCourse, bySource, findEpisode, publicCourse, publicPaper, purgeCourses, purgePapersByShareUrl, type Database } from './model.js';
+import { SmartShareImporter } from './smart-import.js';
+import type { SseHub } from './sse.js';
+import type { JsonStore } from './store.js';
+import type { StreamProxy } from './stream.js';
+import type { CloudProvider, Course, ShareLinkGroup } from './types.js';
+import {
+  calibration,
+  cloudConfigPatch,
+  courseControl,
+  editSource,
+  matches,
+  newSource,
+  paperControl,
+  provider as providerSchema,
+  queryText,
+  shareGroupCheck,
+  shareGroupDelete,
+  shareGroupReplace,
+  smartImportInput,
+} from './validation.js';
+import type { ShareLinkWatcher } from './watcher.js';
+import { z } from 'zod';
+
+const mountBaiduSchema = z.strictObject({
+  mountPath: z.string().trim().min(1).max(256),
+  refreshToken: z.string().trim().min(10).max(2048),
+  rootFolderPath: z.string().trim().max(512).optional(),
+  downloadApi: z.enum(['official', 'crack', 'crack_video']).optional(),
+  remark: z.string().trim().max(200).optional(),
+});
+
+const mountProviderSchema = z.strictObject({
+  provider: providerSchema,
+  mountPath: z.string().trim().min(1).max(256),
+  cookie: z.string().trim().max(16_000).optional(),
+  refreshToken: z.string().trim().max(2048).optional(),
+  username: z.string().trim().max(128).optional(),
+  password: z.string().trim().max(256).optional(),
+  shareKey: z.string().trim().max(256).optional(),
+  sharePassword: z.string().trim().max(64).optional(),
+  rootFolder: z.string().trim().max(512).optional(),
+  downloadApi: z.enum(['official', 'crack', 'crack_video']).optional(),
+  remark: z.string().trim().max(200).optional(),
+  setActive: z.boolean().optional(),
+});
+
+function buildShareGroups(db: Database, watcher: ShareLinkWatcher): ShareLinkGroup[] {
+  const map = new Map<string, ShareLinkGroup>();
+  for (const entry of db.catalog) {
+    const src = watcher.isSyncing(entry.source.id)
+      ? { ...entry.source, syncStatus: 'syncing' as const }
+      : entry.source;
+    const key = `${src.provider}|${src.shareUrl}`;
+    let group = map.get(key);
+    if (!group) {
+      group = {
+        key,
+        provider: src.provider,
+        shareUrl: src.shareUrl,
+        extractCode: src.extractCode,
+        liveMode: src.liveMode,
+        courseCount: 0,
+        episodeCount: 0,
+        publishedCount: 0,
+        errorCount: 0,
+        lastSyncedAt: src.lastSyncedAt,
+        sampleTitles: [],
+        courseIds: [],
+        sourceIds: [],
+        errorMessage: src.errorMessage,
+      };
+      map.set(key, group);
+    }
+    group.courseCount += 1;
+    group.episodeCount += entry.course.episodes.length;
+    if (entry.course.published !== false) group.publishedCount += 1;
+    if (src.syncStatus === 'error') {
+      group.errorCount += 1;
+      if (!group.errorMessage && src.errorMessage) group.errorMessage = src.errorMessage;
+    }
+    if (src.lastSyncedAt > group.lastSyncedAt) group.lastSyncedAt = src.lastSyncedAt;
+    if (group.sampleTitles.length < 3) group.sampleTitles.push(entry.course.title);
+    group.courseIds.push(entry.course.id);
+    group.sourceIds.push(src.id);
+  }
+
+  return [...map.values()].sort((a, b) => {
+    if (a.liveMode !== b.liveMode) return a.liveMode === 'live_share' ? -1 : 1;
+    if (b.errorCount !== a.errorCount) return b.errorCount - a.errorCount;
+    return b.courseCount - a.courseCount;
+  });
+}
+
+const countQuestions = (course: Course) => course.episodes.reduce((sum, ep) => sum + ep.questions.length, 0);
+
+export function courseRoutes(
+  store: JsonStore,
+  watcher: ShareLinkWatcher,
+  hub: SseHub,
+  env: NodeJS.ProcessEnv,
+  cloudConfig?: RuntimeCloudConfig,
+  adapters?: Adapters,
+  stream?: StreamProxy,
+  embeddedOpenlist?: EmbeddedOpenlist,
+  providedSmartImporter?: SmartShareImporter,
+) {
+  const router = Router();
+  router.get('/courses', (req, res) => {
+    const exam = queryText(req.query.exam);
+    const subject = queryText(req.query.subject);
+    const module = queryText(req.query.module);
+    const q = queryText(req.query.q);
+    const series = queryText(req.query.seriesOnly) === 'true';
+    const compact = queryText(req.query.compact) === 'true';
+    const sort = queryText(req.query.sort);
+    const items = store.data.catalog.map(entry => {
+      const course = publicCourse(entry);
+      return {
+        ...course,
+        episodes: course.episodes.map(({ handoutFiles: _hf, handoutLinks, ...ep }, idx) => ({
+          ...ep,
+          handoutLinks: compact && idx > 0 ? [] : handoutLinks,
+        })),
+      };
+    }).filter(course => {
+      if (course.published === false) return false;
+      if (exam && exam !== 'all' && exam !== course.examCategory) return false;
+      if (subject && !['all', '全部科目', course.subjectLabel, course.subject].includes(subject)) return false;
+      if (module && !['all', '全部模块', course.module].includes(module)) return false;
+      if (series && !course.isSeries) return false;
+      return matches(q, course.title, course.module, course.teacher, course.examCategory, course.subjectLabel)
+        || course.episodes.some(ep => matches(q, ep.title));
+    });
+    items.sort((a, b) => {
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinDiff !== 0) return pinDiff;
+      if (sort === 'latest') return b.updatedAt.localeCompare(a.updatedAt);
+      if (sort === 'questions') return countQuestions(b) - countQuestions(a);
+      return b.views - a.views;
+    });
+    res.json({ items, total: items.length });
+  });
+  router.get('/courses/:courseId', (req, res) => {
+    const entry = byCourse(store.data, req.params.courseId);
+    if (entry.course.published === false) {
+      throw new ApiError(404, entry.source.errorMessage || '课程暂未上架或已隐藏');
+    }
+    res.json({ course: publicCourse(entry) });
+  });
+
+  // 公开真题资料区接口（免登录可浏览、检索与直跳转存）
+  router.get('/papers', (req, res) => {
+    const exam = queryText(req.query.exam);
+    const providerFilter = queryText(req.query.provider);
+    const yearFilter = queryText(req.query.year);
+    const q = queryText(req.query.q);
+    const compact = queryText(req.query.compact) === 'true';
+    const all = (store.data.papers ?? [])
+      .filter(p => {
+        if (p.published === false) return false;
+        if (exam && exam !== 'all' && p.examCategory !== exam) return false;
+        if (providerFilter && providerFilter !== 'all' && p.provider !== providerFilter) return false;
+        if (yearFilter && yearFilter !== 'all' && p.year !== yearFilter) return false;
+        return matches(q, p.title, p.institution, p.examCategory, p.subjectLabel, p.folderPath)
+          || p.files.some(f => matches(q, f.name, f.folderPath));
+      })
+      .sort((a, b) => {
+        const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+        if (pinDiff !== 0) return pinDiff;
+        const yrDiff = b.year.localeCompare(a.year);
+        if (yrDiff !== 0) return yrDiff;
+        return b.fileCount - a.fileCount;
+      });
+    const totalFiles = all.reduce((sum, p) => sum + p.fileCount, 0);
+    const items = all.map(p => {
+      const safe = publicPaper(p);
+      return compact ? { ...safe, files: safe.files.slice(0, 6) } : safe;
+    });
+    res.json({ items, total: items.length, totalFiles });
+  });
+
+  router.get('/papers/:paperId', (req, res) => {
+    const paper = (store.data.papers ?? []).find(p => p.id === req.params.paperId);
+    if (!paper || paper.published === false) throw new ApiError(404, '真题合集不存在或已下架');
+    res.json({ paper: publicPaper(paper) });
+  });
+
+  // Fail-closed admin guard: require explicit ADMIN_PHONES unless ALLOW_OPEN_ADMIN=true in local dev.
+  const admins = (env.ADMIN_PHONES || '').split(',').map(phone => phone.trim()).filter(Boolean);
+  const allowOpenAdmin = env.ALLOW_OPEN_ADMIN === 'true';
+  router.use('/admin', (req, _res, next) => {
+    if (allowOpenAdmin) return next();
+    if (!admins.length) {
+      throw new ApiError(403, '管理后台未配置管理员白名单（请配置 ADMIN_PHONES 或显式开启 ALLOW_OPEN_ADMIN=true）');
+    }
+    const caller = account(req, store.data).user.phone;
+    if (!admins.includes(caller)) throw new ApiError(403, '没有课程管理权限');
+    next();
+  });
+
+  const currentStorages = async () => (embeddedOpenlist ? embeddedOpenlist.listStorages().catch(() => []) : []);
+
+  router.get('/admin/cloud-config', async (_req, res) => {
+    if (!cloudConfig) throw new ApiError(500, '运行时配置服务未初始化');
+    res.json({ config: cloudConfig.toView(await currentStorages()) });
+  });
+  router.put('/admin/cloud-config', async (req, res) => {
+    if (!cloudConfig) throw new ApiError(500, '运行时配置服务未初始化');
+    const patch = cloudConfigPatch.parse(req.body);
+    const { applyModeToAll, ...fields } = patch;
+    const now = new Date().toISOString();
+    let updatedCount = 0;
+    await store.update(db => {
+      const next = { ...(db.cloudConfig ?? {}), updatedAt: now };
+      if (fields.openlistBaseUrl !== undefined) next.openlistBaseUrl = fields.openlistBaseUrl;
+      if (fields.openlistRoot !== undefined) next.openlistRoot = fields.openlistRoot;
+      if (fields.openlistToken !== undefined) next.openlistToken = fields.openlistToken;
+      if (fields.openlistPassword !== undefined) next.openlistPassword = fields.openlistPassword;
+      if (fields.openlistUse302 !== undefined) next.openlistUse302 = fields.openlistUse302;
+      if (fields.baiduCookie !== undefined) next.baiduCookie = fields.baiduCookie;
+      if (fields.quarkCookie !== undefined) next.quarkCookie = fields.quarkCookie;
+      if (fields.ucCookie !== undefined) next.ucCookie = fields.ucCookie;
+      if (fields.aliyunCookie !== undefined) next.aliyunCookie = fields.aliyunCookie;
+      if (fields.aliyunAccessToken !== undefined) next.aliyunAccessToken = fields.aliyunAccessToken;
+      if (fields.pan123Cookie !== undefined) next.pan123Cookie = fields.pan123Cookie;
+      if (fields.pan123AccessToken !== undefined) next.pan123AccessToken = fields.pan123AccessToken;
+      if (fields.activeProvider !== undefined) {
+        next.activeProvider = fields.activeProvider;
+        const enabled = new Set<CloudProvider>(next.enabledProviders ?? ['baidu', 'quark', 'uc', 'aliyun', '123pan']);
+        enabled.add(fields.activeProvider);
+        next.enabledProviders = [...enabled];
+      }
+      if (fields.enabledProviders !== undefined) {
+        next.enabledProviders = [...new Set(fields.enabledProviders)];
+        if (next.enabledProviders.length > 0 && next.activeProvider && !next.enabledProviders.includes(next.activeProvider)) {
+          next.activeProvider = next.enabledProviders[0];
+        }
+      }
+      if (fields.baiduM3u8Quality !== undefined) next.baiduM3u8Quality = fields.baiduM3u8Quality;
+      if (fields.baiduPublicList !== undefined) next.baiduPublicList = fields.baiduPublicList;
+      if (fields.defaultPlaybackMode !== undefined) next.defaultPlaybackMode = fields.defaultPlaybackMode;
+      delete next.lastAuthError;
+      db.cloudConfig = next;
+      if (applyModeToAll && fields.defaultPlaybackMode) {
+        for (const entry of db.catalog) {
+          if (entry.source.liveMode === 'live_share') {
+            entry.course.playbackMode = fields.defaultPlaybackMode;
+            entry.course.updatedAt = now;
+            updatedCount++;
+          }
+        }
+      }
+    });
+    stream?.clearCache();
+    if (updatedCount > 0 && store.data.catalog[0]) {
+      const first = store.data.catalog[0];
+      hub.broadcast('share_updated', {
+        sourceId: first.source.id,
+        courseId: first.course.id,
+        provider: first.source.provider,
+        shareUrl: first.source.shareUrl,
+        changeSummary: `全站 ${updatedCount} 门分享课程已切换播放模式并热生效`,
+        updatedAt: now,
+      });
+    }
+    res.json({ ok: true, config: cloudConfig.toView(await currentStorages()), updatedCount });
+  });
+  router.post('/admin/cloud-config/test-openlist', async (_req, res) => {
+    if (!adapters?.openlist) throw new ApiError(500, 'OpenList 桥接未初始化');
+    res.json(await adapters.openlist.testConnection());
+  });
+  router.post('/admin/cloud/baidu-qr/start', async (_req, res) => {
+    res.json(await startBaiduQrLogin());
+  });
+  router.get('/admin/cloud/baidu-qr/poll', async (req, res) => {
+    if (!cloudConfig) throw new ApiError(500, '运行时配置服务未初始化');
+    const sign = queryText(req.query.sign);
+    if (!sign) throw new ApiError(400, '缺少扫码标识 sign');
+    const result = await pollBaiduQrLogin(sign);
+    if (result.status === 'confirmed' && result.cookie) {
+      const now = new Date().toISOString();
+      await store.update(db => {
+        const next = { ...(db.cloudConfig ?? {}), updatedAt: now };
+        next.baiduCookie = result.cookie;
+        next.activeProvider = 'baidu';
+        const enabled = new Set<CloudProvider>(next.enabledProviders ?? ['baidu', 'quark', 'uc', 'aliyun', '123pan']);
+        enabled.add('baidu');
+        next.enabledProviders = [...enabled];
+        next.defaultPlaybackMode = 'baidu_m3u8';
+        delete next.lastAuthError;
+        db.cloudConfig = next;
+        for (const entry of db.catalog) {
+          if (entry.source.provider === 'baidu' && entry.source.liveMode === 'live_share') {
+            entry.course.playbackMode = 'baidu_m3u8';
+            entry.course.updatedAt = now;
+          }
+        }
+      });
+      stream?.clearCache();
+      res.json({
+        status: result.status,
+        message: result.message,
+        config: cloudConfig.toView(await currentStorages()),
+      });
+      return;
+    }
+    res.json({ status: result.status, message: result.message });
+  });
+  router.get('/admin/openlist/status', async (_req, res) => {
+    if (!embeddedOpenlist) throw new ApiError(500, '内置 OpenList 管理器未初始化');
+    res.json(await embeddedOpenlist.status());
+  });
+  router.post('/admin/openlist/start', async (_req, res) => {
+    if (!embeddedOpenlist) throw new ApiError(500, '内置 OpenList 管理器未初始化');
+    await embeddedOpenlist.start();
+    stream?.clearCache();
+    res.json(await embeddedOpenlist.status());
+  });
+  router.post('/admin/openlist/stop', async (_req, res) => {
+    if (!embeddedOpenlist) throw new ApiError(500, '内置 OpenList 管理器未初始化');
+    await embeddedOpenlist.stop();
+    stream?.clearCache();
+    res.json(await embeddedOpenlist.status());
+  });
+  router.post('/admin/openlist/restart', async (_req, res) => {
+    if (!embeddedOpenlist) throw new ApiError(500, '内置 OpenList 管理器未初始化');
+    await embeddedOpenlist.restart();
+    stream?.clearCache();
+    res.json(await embeddedOpenlist.status());
+  });
+  router.post('/admin/openlist/mount-baidu', async (req, res) => {
+    if (!embeddedOpenlist) throw new ApiError(500, '内置 OpenList 管理器未初始化');
+    const body = mountBaiduSchema.parse(req.body);
+    const created = await embeddedOpenlist.mountBaiduNetdisk(body);
+    stream?.clearCache();
+    res.json({ ok: true, ...created, status: await embeddedOpenlist.status() });
+  });
+  router.post('/admin/openlist/mount-provider', async (req, res) => {
+    if (!embeddedOpenlist) throw new ApiError(500, '内置 OpenList 管理器未初始化');
+    const body = mountProviderSchema.parse(req.body);
+    const created = await embeddedOpenlist.mountProvider(body);
+    const now = new Date().toISOString();
+    await store.update(db => {
+      const next = { ...(db.cloudConfig ?? {}), updatedAt: now };
+      if (body.provider === 'quark' && body.cookie) next.quarkCookie = body.cookie;
+      if (body.provider === 'uc' && body.cookie) next.ucCookie = body.cookie;
+      const enabled = new Set<CloudProvider>(next.enabledProviders ?? ['baidu', 'quark', 'uc', 'aliyun', '123pan']);
+      enabled.add(body.provider);
+      next.enabledProviders = [...enabled];
+      if (body.setActive) next.activeProvider = body.provider;
+      delete next.lastAuthError;
+      db.cloudConfig = next;
+    });
+    stream?.clearCache();
+    const status = await embeddedOpenlist.status();
+    res.json({
+      ok: true,
+      ...created,
+      status,
+      config: cloudConfig?.toView(status.storages),
+    });
+  });
+  router.delete('/admin/openlist/storages/:id', async (req, res) => {
+    if (!embeddedOpenlist) throw new ApiError(500, '内置 OpenList 管理器未初始化');
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id) || id <= 0) throw new ApiError(400, '无效的挂载 ID');
+    await embeddedOpenlist.deleteStorage(id);
+    stream?.clearCache();
+    res.json({ ok: true, status: await embeddedOpenlist.status() });
+  });
+  router.get('/admin/share-groups', (_req, res) => {
+    const groups = buildShareGroups(store.data, watcher);
+    const demoCount = store.data.catalog.filter(e => e.source.liveMode === 'demo_fallback').length;
+    const errorCount = store.data.catalog.filter(e => e.source.syncStatus === 'error').length;
+    res.json({ groups, demoCount, errorCount, totalCourses: store.data.catalog.length });
+  });
+  router.post('/admin/share-groups/replace', async (req, res) => {
+    const body = shareGroupReplace.parse(req.body);
+    const oldUrl = body.oldShareUrl.trim();
+    const targets = store.data.catalog.filter(e => e.source.shareUrl === oldUrl);
+    if (targets.length === 0) throw new ApiError(404, '未找到使用该旧分享链接的课程');
+    const nextProvider = body.provider ?? targets[0].source.provider;
+    const parsed = parseShareUrl(body.newShareUrl, nextProvider);
+    const nextCode = body.extractCode || parsed.password || targets[0].source.extractCode;
+    const now = new Date().toISOString();
+    const oldBase = oldUrl.split('?')[0];
+    const newBase = parsed.shareUrl.split('?')[0];
+
+    await store.update(db => {
+      for (const entry of db.catalog) {
+        if (entry.source.shareUrl !== oldUrl) continue;
+        entry.source.provider = nextProvider;
+        entry.source.shareUrl = parsed.shareUrl;
+        entry.source.extractCode = nextCode || undefined;
+        entry.source.syncStatus = 'changed';
+        delete entry.source.errorMessage;
+        entry.source.lastSyncedAt = now;
+        entry.course.published = true;
+        entry.course.updatedAt = now;
+        for (const h of entry.handouts) {
+          if (h.url.startsWith(oldBase)) {
+            h.url = h.url.replace(oldBase, newBase);
+            if (nextCode) h.extractCode = nextCode;
+          }
+        }
+        for (const ep of entry.course.episodes) {
+          for (const h of ep.handoutLinks) {
+            if (h.url.startsWith(oldBase)) {
+              h.url = h.url.replace(oldBase, newBase);
+              if (nextCode) h.extractCode = nextCode;
+            }
+          }
+        }
+      }
+    });
+    stream?.clearCache();
+    hub.broadcast('share_updated', {
+      sourceId: targets[0].source.id,
+      courseId: targets[0].course.id,
+      provider: nextProvider,
+      shareUrl: parsed.shareUrl,
+      changeSummary: `已将 ${targets.length} 门课程的旧分享链接批量替换为新链接`,
+      updatedAt: now,
+    });
+    res.json({ ok: true, updatedCourses: targets.length, shareUrl: parsed.shareUrl, extractCode: nextCode });
+  });
+  router.post('/admin/share-groups/delete', async (req, res) => {
+    const body = shareGroupDelete.parse(req.body);
+    if (!body.shareUrl && !body.mode && (!body.courseIds || body.courseIds.length === 0)) {
+      throw new ApiError(400, '请指定要清理的分享链接、类型或课程列表');
+    }
+    const idSet = new Set(body.courseIds ?? []);
+    let removedCourses = 0;
+    let removedEpisodes = 0;
+    let sampleProvider: CloudProvider = 'baidu';
+    let sampleShareUrl = body.shareUrl || '';
+    let sampleSourceId = 'batch';
+    let sampleCourseId = 'batch';
+
+    await store.update(db => {
+      const toRemove = new Set<string>();
+      for (const entry of db.catalog) {
+        const matchUrl = body.shareUrl ? entry.source.shareUrl === body.shareUrl : false;
+        const matchMode = body.mode === 'demo_fallback'
+          ? entry.source.liveMode === 'demo_fallback'
+          : body.mode === 'error'
+            ? entry.source.syncStatus === 'error'
+            : false;
+        const matchId = idSet.has(entry.course.id);
+        if (matchUrl || matchMode || matchId) {
+          toRemove.add(entry.course.id);
+          removedEpisodes += entry.course.episodes.length;
+          if (removedCourses === 0) {
+            sampleProvider = entry.source.provider;
+            sampleShareUrl = entry.source.shareUrl;
+            sampleSourceId = entry.source.id;
+            sampleCourseId = entry.course.id;
+          }
+          removedCourses += 1;
+        }
+      }
+      purgeCourses(db, toRemove);
+      if (body.shareUrl) purgePapersByShareUrl(db, body.shareUrl);
+    });
+
+    stream?.clearCache();
+    if (removedCourses > 0) {
+      hub.broadcast('share_updated', {
+        sourceId: sampleSourceId,
+        courseId: sampleCourseId,
+        provider: sampleProvider,
+        shareUrl: sampleShareUrl,
+        changeSummary: `已彻底清理 ${removedCourses} 门课程（共 ${removedEpisodes} 集视频占位）`,
+        updatedAt: new Date().toISOString(),
+      });
+    }
+    res.json({ ok: true, removedCourses, removedEpisodes });
+  });
+  router.post('/admin/share-groups/check', async (req, res) => {
+    if (!adapters) throw new ApiError(500, '网盘适配器未初始化');
+    const body = shareGroupCheck.parse(req.body ?? {});
+    const autoDeleteInvalid = body.autoDeleteInvalid ?? true;
+    const autoHideInvalid = body.autoHideInvalid ?? !autoDeleteInvalid;
+    const groups = buildShareGroups(store.data, watcher).filter(g => {
+      if (body.shareUrl) return g.shareUrl === body.shareUrl;
+      return g.liveMode === 'live_share';
+    });
+
+    const details: Array<{
+      shareUrl: string;
+      provider: CloudProvider;
+      courseCount: number;
+      valid: boolean;
+      message: string;
+      action?: 'hidden' | 'deleted';
+    }> = [];
+
+    const now = new Date().toISOString();
+    const invalidCourseIds = new Set<string>();
+
+    for (const group of groups) {
+      const sampleEntry = store.data.catalog.find(e => e.source.shareUrl === group.shareUrl);
+      if (!sampleEntry) continue;
+      if (group.liveMode === 'demo_fallback') {
+        details.push({
+          shareUrl: group.shareUrl,
+          provider: group.provider,
+          courseCount: group.courseCount,
+          valid: false,
+          message: '内置演示占位链接（非真实网盘分享）',
+        });
+        group.courseIds.forEach(id => invalidCourseIds.add(id));
+        continue;
+      }
+
+      const cfg = {
+        provider: sampleEntry.source.provider,
+        shareUrl: sampleEntry.source.shareUrl,
+        extractCode: sampleEntry.source.extractCode,
+        folderPath: sampleEntry.source.folderPath,
+      };
+      const adapter = adapters[cfg.provider];
+
+      try {
+        if (adapter.checkShareAlive) {
+          const aliveRes = await adapter.checkShareAlive(cfg);
+          if (aliveRes.alive) {
+            await store.update(db => {
+              for (const entry of db.catalog) {
+                if (entry.source.shareUrl !== group.shareUrl) continue;
+                entry.source.syncStatus = 'synced';
+                delete entry.source.errorMessage;
+                entry.source.lastSyncedAt = now;
+              }
+            });
+            details.push({
+              shareUrl: group.shareUrl,
+              provider: group.provider,
+              courseCount: group.courseCount,
+              valid: true,
+              message: '分享链接有效（网盘页面可正常访问）',
+            });
+            continue;
+          }
+          const msg = `${aliveRes.reason || '网盘分享链接已失效或已被取消'}${autoDeleteInvalid ? '（已自动彻底清除）' : autoHideInvalid ? '（已自动从前台隐藏）' : ''}`;
+          group.courseIds.forEach(id => invalidCourseIds.add(id));
+          if (!autoDeleteInvalid) {
+            await store.update(db => {
+              for (const entry of db.catalog) {
+                if (entry.source.shareUrl !== group.shareUrl) continue;
+                entry.source.syncStatus = 'error';
+                entry.source.errorMessage = msg;
+                if (autoHideInvalid) {
+                  entry.course.published = false;
+                  entry.course.updatedAt = now;
+                }
+              }
+            });
+          }
+          details.push({
+            shareUrl: group.shareUrl,
+            provider: group.provider,
+            courseCount: group.courseCount,
+            valid: false,
+            message: msg,
+            action: autoDeleteInvalid ? 'deleted' : autoHideInvalid ? 'hidden' : undefined,
+          });
+          continue;
+        }
+
+        const dir = await adapter.listFiles(cfg, sampleEntry.files);
+        if (dir.liveMode === 'live_share') {
+          await store.update(db => {
+            for (const entry of db.catalog) {
+              if (entry.source.shareUrl !== group.shareUrl) continue;
+              entry.source.syncStatus = 'synced';
+              delete entry.source.errorMessage;
+              entry.source.lastSyncedAt = now;
+            }
+          });
+          details.push({
+            shareUrl: group.shareUrl,
+            provider: group.provider,
+            courseCount: group.courseCount,
+            valid: true,
+            message: `链接有效（抽检 ${dir.files.length} 个视频）`,
+          });
+        } else {
+          details.push({
+            shareUrl: group.shareUrl,
+            provider: group.provider,
+            courseCount: group.courseCount,
+            valid: false,
+            message: '当前未配置该网盘凭证，无法远端校验（可先在网盘配置中心扫码/配置）',
+          });
+        }
+      } catch (err) {
+        const msg = err instanceof ApiError ? err.message : (err as Error).message || '分享链接已失效或已被删除';
+        group.courseIds.forEach(id => invalidCourseIds.add(id));
+        await store.update(db => {
+          for (const entry of db.catalog) {
+            if (entry.source.shareUrl !== group.shareUrl) continue;
+            entry.source.syncStatus = 'error';
+            entry.source.errorMessage = msg;
+            if (autoHideInvalid) {
+              entry.course.published = false;
+              entry.course.updatedAt = now;
+            }
+          }
+        });
+        details.push({
+          shareUrl: group.shareUrl,
+          provider: group.provider,
+          courseCount: group.courseCount,
+          valid: false,
+          message: msg,
+          action: autoDeleteInvalid ? 'deleted' : autoHideInvalid ? 'hidden' : undefined,
+        });
+      }
+    }
+
+    if (autoDeleteInvalid && invalidCourseIds.size > 0) {
+      await store.update(db => {
+        purgeCourses(db, invalidCourseIds);
+      });
+      stream?.clearCache();
+      hub.broadcast('share_updated', {
+        sourceId: 'check',
+        courseId: 'check',
+        provider: 'baidu',
+        shareUrl: body.shareUrl || '',
+        changeSummary: `失效检测完成：已自动彻底清理 ${invalidCourseIds.size} 门失效课程占位`,
+        updatedAt: now,
+      });
+    } else if (autoHideInvalid && invalidCourseIds.size > 0) {
+      hub.broadcast('share_updated', {
+        sourceId: 'check',
+        courseId: 'check',
+        provider: 'baidu',
+        shareUrl: body.shareUrl || '',
+        changeSummary: `失效检测完成：已自动从前台隐藏 ${invalidCourseIds.size} 门失效课程`,
+        updatedAt: now,
+      });
+    }
+
+    const valid = details.filter(d => d.valid).length;
+    const invalid = details.length - valid;
+    res.json({ ok: true, checked: details.length, valid, invalid, details });
+  });
+  const smartImporter = providedSmartImporter ?? (adapters ? new SmartShareImporter(store, adapters, hub, cloudConfig) : undefined);
+
+  router.get('/admin/daily-sync/status', (_req, res) => {
+    res.json({ dailySync: watcher.getDailySyncStatus() });
+  });
+  router.post('/admin/daily-sync/run', (_req, res) => {
+    const status = watcher.getDailySyncStatus();
+    if (!status.running) {
+      void watcher.runDailySync('manual').catch(() => {});
+    }
+    res.json({ dailySync: watcher.getDailySyncStatus() });
+  });
+  router.get('/admin/papers', (req, res) => {
+    const q = queryText(req.query.q);
+    const items = (store.data.papers ?? [])
+      .filter(p => matches(q, p.title, p.institution, p.examCategory, p.subjectLabel, p.shareUrl, p.folderPath)
+        || p.files.some(f => matches(q, f.name)))
+      .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt.localeCompare(a.updatedAt));
+    const totalFiles = items.reduce((s, p) => s + p.fileCount, 0);
+    res.json({ items, total: items.length, totalFiles });
+  });
+  router.patch('/admin/papers/:paperId', async (req, res) => {
+    const patch = paperControl.parse(req.body);
+    const updated = await store.update(db => {
+      const target = (db.papers ?? []).find(p => p.id === req.params.paperId);
+      if (!target) throw new ApiError(404, '真题合集不存在');
+      Object.assign(target, patch, { updatedAt: new Date().toISOString() });
+      return target;
+    });
+    hub.broadcast('share_updated', {
+      sourceId: updated.id,
+      courseId: updated.id,
+      provider: updated.provider,
+      shareUrl: updated.shareUrl,
+      changeSummary: `真题区《${updated.title}》配置已实时更新`,
+      updatedAt: updated.updatedAt,
+    });
+    res.json({ paper: updated });
+  });
+  router.delete('/admin/papers/:paperId', async (req, res) => {
+    const removed = await store.update(db => {
+      db.papers ??= [];
+      const idx = db.papers.findIndex(p => p.id === req.params.paperId);
+      if (idx === -1) throw new ApiError(404, '真题合集不存在');
+      const [item] = db.papers.splice(idx, 1);
+      return item;
+    });
+    hub.broadcast('share_updated', {
+      sourceId: removed.id,
+      courseId: removed.id,
+      provider: removed.provider,
+      shareUrl: removed.shareUrl,
+      changeSummary: `已从真题区移除《${removed.title}》`,
+      updatedAt: new Date().toISOString(),
+    });
+    res.json({ ok: true });
+  });
+
+  router.post('/admin/smart-import', (req, res) => {
+    if (!smartImporter) throw new ApiError(500, '智能导入引擎未初始化');
+    const body = smartImportInput.parse(req.body);
+    const job = smartImporter.start(body.rawText, body.playbackMode);
+    res.json({ job });
+  });
+  router.get('/admin/smart-import', (_req, res) => {
+    if (!smartImporter) throw new ApiError(500, '智能导入引擎未初始化');
+    res.json({ items: smartImporter.listJobs() });
+  });
+  router.get('/admin/smart-import/:jobId', (req, res) => {
+    if (!smartImporter) throw new ApiError(500, '智能导入引擎未初始化');
+    res.json({ job: smartImporter.getJob(req.params.jobId) });
+  });
+
+  router.get('/admin/analytics', (_req, res) => {
+    res.json(buildAnalyticsSummary(store.data, hub.size));
+  });
+  router.get('/admin/courses', (req, res) => {
+    const q = queryText(req.query.q);
+    const items = store.data.catalog
+      .map(entry => ({
+        ...entry.course,
+        shareSource: watcher.isSyncing(entry.source.id) ? { ...entry.source, syncStatus: 'syncing' as const } : entry.source,
+        episodes: entry.course.episodes.map(({ handoutFiles: _hf, handoutLinks, ...ep }, idx) => ({
+          ...ep,
+          handoutLinks: idx === 0 ? handoutLinks : [],
+        })),
+      }))
+      .filter(c => matches(q, c.title, c.teacher, c.examCategory, c.module, c.shareSource?.shareUrl));
+    res.json({ items, total: items.length });
+  });
+  router.patch('/admin/courses/:courseId/control', async (req, res) => {
+    const patch = courseControl.parse(req.body);
+    const updated = await store.update(db => {
+      const entry = byCourse(db, req.params.courseId);
+      Object.assign(entry.course, patch, { updatedAt: new Date().toISOString() });
+      return entry;
+    });
+    const parts: string[] = [];
+    if (patch.published !== undefined) parts.push(patch.published ? '已上架前台展示' : '已下架隐藏');
+    if (patch.pinned !== undefined) parts.push(patch.pinned ? '已置顶推荐' : '已取消置顶');
+    if (patch.playbackMode) {
+      parts.push(
+        patch.playbackMode === 'baidu_m3u8'
+          ? '切换为 OpenList / 百度 M3U8 流畅播放'
+          : patch.playbackMode === 'share_redirect'
+            ? '切换为网页转链直达（零服务器带宽）'
+            : patch.playbackMode === 'direct_url'
+              ? '切换为网盘直链播放'
+              : '切换为服务器代理流',
+      );
+    }
+    const summary = parts.join('、') || '课程配置已实时更新';
+    hub.broadcast('share_updated', {
+      sourceId: updated.source.id,
+      courseId: updated.course.id,
+      provider: updated.source.provider,
+      shareUrl: updated.source.shareUrl,
+      changeSummary: `${updated.course.title}：${summary}`,
+      updatedAt: updated.course.updatedAt,
+      course: publicCourse(updated),
+    });
+    res.json({ course: publicCourse(updated), summary });
+  });
+  router.delete('/admin/sources/:id', async (req, res) => {
+    const removed = await store.update(db => {
+      const entry = bySource(db, req.params.id);
+      purgeCourses(db, new Set([entry.course.id]));
+      return entry;
+    });
+    stream?.clearCache();
+    hub.broadcast('share_updated', {
+      sourceId: removed.source.id,
+      courseId: removed.course.id,
+      provider: removed.source.provider,
+      shareUrl: removed.source.shareUrl,
+      changeSummary: `已彻底移除课程《${removed.course.title}》及全部占位`,
+      updatedAt: new Date().toISOString(),
+    });
+    res.json({ ok: true });
+  });
+  router.get('/admin/sources', (_req, res) => {
+    const items = store.data.catalog.map(({ source }) => watcher.isSyncing(source.id) ? { ...source, syncStatus: 'syncing' } : source);
+    res.json({ items });
+  });
+  router.post('/admin/sources', async (req, res) => {
+    res.json(await watcher.create(newSource.parse(req.body)));
+  });
+  router.put('/admin/sources/:id', async (req, res) => {
+    res.json(await watcher.sync(req.params.id, editSource.parse(req.body)));
+  });
+  router.post('/admin/sources/:id/sync', async (req, res) => {
+    res.json(await watcher.sync(req.params.id));
+  });
+  router.get('/admin/tasks', (_req, res) => {
+    res.json({ items: watcher.tasks() });
+  });
+  router.put('/admin/courses/:courseId/episodes/:episodeId/questions', async (req, res) => {
+    const { questions, materials } = calibration.parse(req.body);
+    const updated = await store.update(db => {
+      const entry = findEpisode(db, req.params.courseId, req.params.episodeId);
+      const { episode, course, task } = entry;
+      if (questions.some(question => question.type !== episode.subject)) throw new ApiError(400, '题型与选集科目不一致');
+      episode.questions = questions;
+      if (materials !== undefined) episode.materials = materials;
+      episode.parseStatus = 'done';
+      episode.parseProgress = 100;
+      episode.handoutMeta = handoutMeta(episode);
+      course.updatedAt = new Date().toISOString();
+      const completed = course.episodes.filter(item => item.parseStatus === 'done').length;
+      task.detail = `已索引 ${course.episodes.length} 个视频，${completed} 集已完成题目处理`;
+      return { entry, episode };
+    });
+    hub.broadcast('share_updated', {
+      sourceId: updated.entry.source.id,
+      courseId: updated.entry.course.id,
+      provider: updated.entry.source.provider,
+      shareUrl: updated.entry.source.shareUrl,
+      changeSummary: `${updated.episode.code} 题目校准已更新`,
+      updatedAt: updated.entry.course.updatedAt,
+      course: publicCourse(updated.entry),
+    });
+    res.json({ episode: updated.episode });
+  });
+  return router;
+}

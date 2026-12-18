@@ -1,0 +1,33 @@
+services:
+  kaogong:
+    build:
+      context: .
+      args:
+        GITHUB_MIRROR: ${GITHUB_MIRROR:-}
+    container_name: kaogong
+    restart: unless-stopped
+    ports:
+      - "${PORT:-3001}:3001"
+      # 默认仅本机暴露内嵌 OpenList 端口（更安全）；如需直接通过服务器 IP:5244 访问，可改为 "5244:5244"
+      - "${EMBEDDED_OPENLIST_BIND:-127.0.0.1:5244}:5244"
+    environment:
+      PORT: "3001"
+      TRUST_PROXY: "${TRUST_PROXY:-true}"
+      PUBLIC_BASE_URL: "${PUBLIC_BASE_URL:-}"
+      AUTH_DEMO_MODE: "${AUTH_DEMO_MODE:-false}"
+      ADMIN_PHONES: "${ADMIN_PHONES:-garcin}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-change-me-in-env}"
+      ALLOW_OPEN_ADMIN: "${ALLOW_OPEN_ADMIN:-false}"
+      EMBEDDED_OPENLIST: "${EMBEDDED_OPENLIST:-true}"
+      EMBEDDED_OPENLIST_PORT: "5244"
+      OPENLIST_ADMIN_PASSWORD: "${OPENLIST_ADMIN_PASSWORD:-}"
+      PUBLIC_OPENLIST_URL: "${PUBLIC_OPENLIST_URL:-}"
+      OPENLIST_USE_302: "${OPENLIST_USE_302:-true}"
+      BAIDU_PUBLIC_LIST: "${BAIDU_PUBLIC_LIST:-false}"
+      BAIDU_COOKIE: "${BAIDU_COOKIE:-}"
+      QUARK_COOKIE: "${QUARK_COOKIE:-}"
+      UC_COOKIE: "${UC_COOKIE:-}"
+      STREAM_ALLOWED_HOSTS: "${STREAM_ALLOWED_HOSTS:-}"
+    volumes:
+      - ./backend/data:/app/backend/data
+      - ./openlist/data:/app/openlist/data

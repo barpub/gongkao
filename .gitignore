@@ -1,0 +1,12 @@
+node_modules/
+dist/
+.env
+.env.local
+backend/.env
+backend/data/*.json
+backend/data/*.tmp
+*.log
+*.tsbuildinfo
+openlist/openlist
+openlist/openlist.exe
+openlist/data/

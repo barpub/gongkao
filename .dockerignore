@@ -1,0 +1,13 @@
+.git
+.gitignore
+node_modules
+**/node_modules
+**/dist
+**/*.tsbuildinfo
+*.log
+openlist/
+backend/.env
+backend/data/*.tmp
+backend/data/*.bak
+deploy/
+DEPLOY.md

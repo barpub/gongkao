@@ -1,0 +1,678 @@
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
+import dns from 'node:dns/promises';
+import http, { type IncomingMessage } from 'node:http';
+import https from 'node:https';
+import { isIP } from 'node:net';
+import { pipeline } from 'node:stream/promises';
+import ipaddr from 'ipaddr.js';
+import type { Request, Response } from 'express';
+import type { Adapters } from './adapters/index.js';
+import { browserAgent } from './adapters/metadata.js';
+import { providerHost, providers, type M3u8Playlist, type StreamTarget } from './adapters/share.js';
+import type { RuntimeCloudConfig } from './cloud-config.js';
+import { buildProviderDeepLink } from './handout-matcher.js';
+import { ApiError, byId, bySource, findEpisode, sha256, type CatalogEntry, type RemoteFile } from './model.js';
+import type { JsonStore } from './store.js';
+import type { StreamInfo } from './types.js';
+
+const maxRedirects = 4;
+const linkLifetime = 60;
+const m3u8Lifetime = 90;
+const segTokenTtlMs = 15 * 60_000;
+const maxConcurrentStreamsPerIp = 6;
+const streamRateWindowMs = 60_000;
+const maxStreamRequestsPerMin = 300;
+const deny = () => new ApiError(403, '禁止访问未授权的播放地址');
+
+function fileVersion(entry: CatalogEntry, file: RemoteFile) {
+  return sha256(`${entry.source.provider}|${entry.source.shareUrl}|${file.id}|${file.size}|${file.modifiedAt}`).slice(0, 16);
+}
+
+export function checkDestination(value: string, allow: Set<string>): URL {
+  const url = URL.parse(value);
+  if (!url || !['http:', 'https:'].includes(url.protocol) || url.username || url.password
+    || /[\\\x00-\x1f]/.test(value)) throw deny();
+  const host = url.hostname;
+  const ip = host.replace(/^\[|\]$/g, '');
+  if (isIP(ip) && !publicIp(ip)) throw deny();
+  if (/^localhost$|\.(?:localhost|local|internal|lan)$|\.$/i.test(host)) throw deny();
+  const trusted = !url.port && providers.some(provider => providerHost(provider, host));
+  if (!trusted && !allow.has(url.host)) throw deny();
+  return url;
+}
+
+function publicIp(address: string) {
+  if (!isIP(address) || address === '168.63.129.16') return false;
+  const ip = ipaddr.parse(address);
+  if (ip.range() !== 'unicast') return false;
+  return ip.kind() === 'ipv4' || ip.match(ipaddr.IPv6.parse('2000::'), 3);
+}
+
+async function resolvePublic(hostname: string) {
+  const host = hostname.replace(/^\[|\]$/g, '');
+  const family = isIP(host);
+  const addresses = family ? [{ address: host, family }] : await dns.lookup(host, { all: true });
+  // Reject mixed public/private answers too. The exact approved address is pinned below.
+  if (!addresses.length || addresses.some(result => !publicIp(result.address))) throw deny();
+  return addresses.find(result => result.family === 4) ?? addresses[0];
+}
+
+async function upstreamRequest(url: URL, method: string, headers: http.OutgoingHttpHeaders, signal: AbortSignal) {
+  const { address, family } = await resolvePublic(url.hostname);
+  signal.throwIfAborted();
+  const transport = url.protocol === 'https:' ? https : http;
+  return new Promise<IncomingMessage>((resolve, reject) => {
+    // Keep the original hostname for TLS and Host, but connect only to the checked IP.
+    const request = transport.request(url, {
+      method, agent: false, headers, signal, family,
+      lookup: (_host, _options, callback) => callback(null, address, family),
+    });
+    const deadline = setTimeout(() => request.destroy(new Error('网盘连接超时')), 15_000).unref();
+    request.once('close', () => clearTimeout(deadline));
+    request.once('response', response => {
+      clearTimeout(deadline);
+      resolve(response);
+    });
+    // A timeout or client abort may still emit a request error after headers have arrived.
+    request.on('error', reject);
+    request.setTimeout(30_000, () => request.destroy(new Error('网盘读取超时')));
+    request.end();
+  });
+}
+
+async function openStream(target: StreamTarget, req: Request, signal: AbortSignal, allow: Set<string>) {
+  const headers: http.OutgoingHttpHeaders = {
+    'user-agent': target.userAgent || browserAgent, 'accept-encoding': 'identity',
+  };
+  if (target.referer) headers.referer = target.referer;
+  if (target.cookie) headers.cookie = target.cookie;
+  if (req.headers.range) headers.range = req.headers.range;
+  let url = checkDestination(target.url, allow);
+  for (let hop = 0; hop <= maxRedirects; hop++) {
+    const response = await upstreamRequest(url, req.method, headers, signal);
+    if (![301, 302, 303, 307, 308].includes(response.statusCode ?? 0)) return response;
+    response.destroy();
+    const location = response.headers.location;
+    if (!location) break;
+    const next = checkDestination(new URL(location, url).href, allow);
+    if (next.origin !== url.origin) {
+      delete headers.cookie;
+      delete headers.referer;
+      headers['user-agent'] = browserAgent;
+    }
+    url = next;
+  }
+  throw new ApiError(502, '网盘播放地址重定向无效');
+}
+
+interface ByteRequest {
+  start?: number;
+  end?: number;
+}
+
+function parseRange(range: string | undefined): ByteRequest | undefined {
+  if (range === undefined) return;
+  const parts = /^bytes=(\d{0,16})-(\d{0,16})$/i.exec(range);
+  const start = parts?.[1] ? Number(parts[1]) : undefined;
+  const end = parts?.[2] ? Number(parts[2]) : undefined;
+  if ((!Number.isSafeInteger(start ?? 0) || !Number.isSafeInteger(end ?? 0))
+      || (start === undefined && !end) || (start !== undefined && end !== undefined && start > end)) {
+    throw new ApiError(416, '请请求单段有效的字节范围');
+  }
+  return { start, end };
+}
+
+function sliceBounds(request: ByteRequest, size: number) {
+  const start = request.start ?? Math.max(0, size - request.end!);
+  const end = request.start === undefined ? size - 1 : Math.min(request.end ?? size - 1, size - 1);
+  return { start, end };
+}
+
+// A few CDNs ignore Range but send a reliable Content-Length. Stop reading as soon as
+// the requested interval finishes and hold at most the current stream chunk in memory.
+async function* sliceBody(body: IncomingMessage, start: number, end: number) {
+  let offset = 0;
+  for await (const chunk of body) {
+    const next = offset + chunk.length;
+    if (next > start) yield chunk.subarray(Math.max(0, start - offset), end - offset + 1);
+    if (next > end) return;
+    offset = next;
+  }
+  throw new Error('上游媒体流提前结束');
+}
+
+function applyResponseHeaders(upstream: IncomingMessage, res: Response, requested?: ByteRequest) {
+  const { statusCode, headers } = upstream;
+  if (statusCode === 416) {
+    if (headers['content-range']) res.setHeader('Content-Range', headers['content-range']);
+    throw new ApiError(416, '超出视频范围');
+  }
+  if (statusCode !== 200 && statusCode !== 206) throw new ApiError(502, '网盘拒绝播放请求');
+  if (headers['content-encoding'] && headers['content-encoding'] !== 'identity') {
+    throw new ApiError(502, '网盘返回了压缩的媒体数据');
+  }
+  if (statusCode === 206) {
+    const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/i.exec(headers['content-range'] ?? '');
+    const length = headers['content-length'];
+    if (!range || Number(range[1]) > Number(range[2])
+        || (range[3] !== '*' && Number(range[2]) >= Number(range[3]))
+        || (length && Number(length) !== Number(range[2]) - Number(range[1]) + 1)) {
+      throw new ApiError(502, '网盘未提供有效的分段信息');
+    }
+    if (requested && range[3] !== '*') {
+      const expected = sliceBounds(requested, Number(range[3]));
+      if (Number(range[1]) !== expected.start || Number(range[2]) > expected.end) {
+        throw new ApiError(502, '网盘分段与请求范围不匹配');
+      }
+    }
+  }
+  const mediaType = (headers['content-type'] || 'application/octet-stream').split(';')[0].trim();
+  if (!/^(?:video\/[\w.+-]+|(?:application|binary)\/octet-stream|application\/mp4)$/i.test(mediaType)) {
+    throw new ApiError(502, '网盘返回了非视频响应');
+  }
+  let body: IncomingMessage | AsyncIterable<Buffer> = upstream;
+  if (statusCode === 200 && requested) {
+    const size = Number(headers['content-length']);
+    if (!Number.isSafeInteger(size) || size < 0) throw new ApiError(502, '网盘未提供可分段的媒体长度');
+    const { start, end } = sliceBounds(requested, size);
+    if (start >= size) {
+      res.setHeader('Content-Range', `bytes */${size}`);
+      throw new ApiError(416, '超出视频范围');
+    }
+    res.status(206).set({ 'Content-Range': `bytes ${start}-${end}/${size}`, 'Content-Length': String(end - start + 1) });
+    body = sliceBody(upstream, start, end);
+  } else {
+    res.status(statusCode);
+    if (headers['content-length']) res.setHeader('Content-Length', headers['content-length']);
+    if (statusCode === 206) res.setHeader('Content-Range', headers['content-range']!);
+  }
+  res.set({ 'Content-Type': mediaType, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, no-store', 'X-Accel-Buffering': 'no' });
+  for (const key of ['etag', 'last-modified']) {
+    if (headers[key] !== undefined) res.setHeader(key, headers[key]);
+  }
+  return body;
+}
+
+export class StreamProxy {
+  private readonly allow: Set<string>;
+  private readonly cache = new Map<string, { expires: number; target: Promise<StreamTarget> }>();
+  private readonly m3u8Cache = new Map<string, { expires: number; playlist: Promise<M3u8Playlist> }>();
+  private readonly segKey = randomBytes(32);
+  private readonly activeStreamsByIp = new Map<string, number>();
+  private readonly rateByIp = new Map<string, number[]>();
+  private readonly rateLimitDisabled: boolean;
+
+  constructor(
+    private readonly store: JsonStore,
+    private readonly adapters: Adapters,
+    env: NodeJS.ProcessEnv,
+    private readonly cloudConfig?: RuntimeCloudConfig,
+  ) {
+    this.allow = new Set((env.STREAM_ALLOWED_HOSTS || '').split(',').map(host => host.trim().toLowerCase()).filter(Boolean));
+    this.rateLimitDisabled = env.STREAM_DISABLE_RATE_LIMIT === 'true';
+  }
+
+  clearCache() {
+    this.cache.clear();
+    this.m3u8Cache.clear();
+  }
+
+  private signSegment(url: string, referer?: string): string {
+    const payload = Buffer.from(JSON.stringify({ u: url, r: referer || '', e: Date.now() + segTokenTtlMs })).toString('base64url');
+    const sig = createHmac('sha256', this.segKey).update(payload).digest('base64url');
+    return `${payload}.${sig}`;
+  }
+
+  private verifySegment(token: string): { url: string; referer?: string } {
+    const parts = token.split('.');
+    if (parts.length !== 2) throw deny();
+    const [payload, sig] = parts;
+    const expected = createHmac('sha256', this.segKey).update(payload).digest('base64url');
+    const a = Buffer.from(sig);
+    const b = Buffer.from(expected);
+    if (a.length !== b.length || !timingSafeEqual(a, b)) throw deny();
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { u: string; r?: string; e: number };
+    if (!parsed.u || parsed.e <= Date.now()) throw new ApiError(410, '视频分片链接已过期，请刷新播放');
+    return { url: parsed.u, referer: parsed.r || undefined };
+  }
+
+  private async fetchM3u8(entry: CatalogEntry, file: RemoteFile): Promise<M3u8Playlist> {
+    const { source } = entry;
+    const version = fileVersion(entry, file);
+    const key = `m3u8/${source.id}/${version}/${file.id}`;
+    const saved = this.m3u8Cache.get(key);
+    if (saved && saved.expires > Date.now()) {
+      return saved.playlist;
+    }
+    if (this.m3u8Cache.size >= 128) this.m3u8Cache.delete(this.m3u8Cache.keys().next().value!);
+
+    const adapter = this.adapters[source.provider];
+    const work = (async (): Promise<M3u8Playlist> => {
+      if (adapter.resolveM3u8 && adapter.canM3u8?.(source)) {
+        return adapter.resolveM3u8(source, file);
+      }
+      // If OpenList is configured and returns an M3U8 URL, fetch the playlist text from OpenList's raw_url.
+      const target = await this.link(entry, file);
+      const targetUrl = checkDestination(target.url, this.allow);
+      const res = await fetch(targetUrl, {
+        headers: {
+          'user-agent': target.userAgent || browserAgent,
+          ...(target.referer ? { referer: target.referer } : {}),
+          ...(target.cookie ? { cookie: target.cookie } : {}),
+        },
+        redirect: 'error',
+        signal: AbortSignal.timeout(12_000),
+      });
+      const text = await res.text();
+      if (!res.ok || !text.trimStart().startsWith('#EXTM3U')) {
+        throw new ApiError(502, '网盘未返回有效的 M3U8 播放列表');
+      }
+      return { playlist: text, baseUrl: target.url, referer: target.referer };
+    })();
+
+    this.m3u8Cache.set(key, { playlist: work, expires: Date.now() + m3u8Lifetime * 1000 });
+    try {
+      return await work;
+    } catch (error) {
+      if (this.m3u8Cache.get(key)?.playlist === work) this.m3u8Cache.delete(key);
+      throw error;
+    }
+  }
+
+  private rewriteM3u8(playlist: M3u8Playlist, proxySegments: boolean): string {
+    const lines = playlist.playlist.split(/\r?\n/);
+    const out: string[] = [];
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line) {
+        out.push(raw);
+        continue;
+      }
+      if (line.startsWith('#')) {
+        // Rewrite URI="..." inside EXT-X-MAP / EXT-X-KEY if present
+        out.push(raw.replace(/URI="([^"]+)"/g, (_m, uri: string) => {
+          const abs = new URL(uri, playlist.baseUrl).href;
+          checkDestination(abs, this.allow);
+          return proxySegments ? `URI="/api/stream/hls-seg?t=${encodeURIComponent(this.signSegment(abs, playlist.referer))}"` : `URI="${abs}"`;
+        }));
+        continue;
+      }
+      const abs = new URL(line, playlist.baseUrl).href;
+      checkDestination(abs, this.allow);
+      out.push(proxySegments ? `/api/stream/hls-seg?t=${encodeURIComponent(this.signSegment(abs, playlist.referer))}` : abs);
+    }
+    return out.join('\n');
+  }
+
+  private checkRate(req?: Request) {
+    if (!req || this.rateLimitDisabled) return;
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const now = Date.now();
+    const hits = (this.rateByIp.get(ip) ?? []).filter(ts => now - ts < streamRateWindowMs);
+    if (hits.length >= maxStreamRequestsPerMin) {
+      throw new ApiError(429, '播放请求过于频繁，请稍后再试');
+    }
+    hits.push(now);
+    this.rateByIp.set(ip, hits);
+  }
+
+  private async link(entry: CatalogEntry, file: RemoteFile, expired?: StreamTarget): Promise<StreamTarget> {
+    const { source } = entry;
+    const version = fileVersion(entry, file);
+    const key = `${source.id}/${version}/${file.id}`;
+    const saved = this.cache.get(key);
+    if (saved && saved.expires > Date.now()) {
+      const target = await saved.target;
+      if (target !== expired) return target;
+      if (saved !== this.cache.get(key)) return this.link(entry, file);
+    }
+    if (this.cache.size >= 256) this.cache.delete(this.cache.keys().next().value!);
+    const target = this.adapters[source.provider].resolveStreamUrl(source, file).then(value => {
+      checkDestination(value.url, this.allow);
+      return value;
+    });
+    this.cache.set(key, { target, expires: Date.now() + linkLifetime * 1000 });
+    try {
+      return await target;
+    } catch (error) {
+      if (this.cache.get(key)?.target === target) this.cache.delete(key);
+      throw error;
+    }
+  }
+
+  async info(courseId: string, episodeId: string, req?: Request): Promise<StreamInfo> {
+    this.checkRate(req);
+    const entry = findEpisode(this.store.data, courseId, episodeId);
+    const { source, course, episode } = entry;
+    const file = byId(entry.files, episode.remoteFileId, '远端文件');
+    const adapter = this.adapters[source.provider];
+    const demo = source.liveMode === 'demo_fallback' || file.simulated;
+    if (!demo && course.published === false) {
+      throw new ApiError(404, source.errorMessage || '该课程暂未上架或网盘分享链接已失效');
+    }
+    const canStream = !demo && (adapter.canStream ? adapter.canStream(source) : true);
+    const canM3u8 = !demo && Boolean(adapter.canM3u8?.(source));
+    const openlistEnabled = Boolean(this.adapters.openlist?.enabled);
+    const shareDeepUrl = buildProviderDeepLink(source, file) || source.shareUrl;
+    const preferredMode = course.playbackMode ?? this.cloudConfig?.defaultPlaybackMode;
+    const v = fileVersion(entry, file);
+    const proxyPath = `/api/stream/proxy/${encodeURIComponent(source.id)}/${encodeURIComponent(file.id)}?v=${v}`;
+    const hlsPath = `/api/stream/hls/${encodeURIComponent(source.id)}/${encodeURIComponent(file.id)}/index.m3u8?v=${v}`;
+
+    // Zero-server-bandwidth mode 1: explicit share redirect or live share without any streaming credentials.
+    if (!demo && (preferredMode === 'share_redirect' || (!preferredMode && !canStream && !canM3u8))) {
+      return {
+        mode: 'share_redirect',
+        streamUrl: shareDeepUrl,
+        shareDeepUrl,
+        extractCode: source.extractCode,
+        provider: source.provider,
+        shareUrl: source.shareUrl,
+        resolvedAt: new Date().toISOString(),
+        expiresInSec: 0,
+        remoteFileName: file.name,
+        note: '网页转链直达网盘原视频（零服务器带宽负载），本服务器仅分发题目与选项。',
+      };
+    }
+
+    // Mode 2: Baidu M3U8 / OpenList smart playback (ultra-low server load!)
+    if (!demo && preferredMode === 'baidu_m3u8') {
+      // 2a. Prefer OpenList 302 / CDN direct URL when OpenList is configured (OAuth auto-refresh, 0 server bandwidth).
+      if (openlistEnabled) {
+        try {
+          const target = await this.link(entry, file);
+          if (/\.m3u8(?:\?|$)/i.test(target.url)) {
+            return {
+              mode: 'hls_m3u8',
+              streamUrl: hlsPath,
+              fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
+              shareDeepUrl,
+              extractCode: source.extractCode,
+              provider: source.provider,
+              shareUrl: source.shareUrl,
+              resolvedAt: new Date().toISOString(),
+              expiresInSec: m3u8Lifetime,
+              remoteFileName: file.name,
+              note: 'OpenList M3U8 流畅播放（自动续期 OAuth · 分片直连网盘 CDN）。',
+            };
+          }
+          if (this.adapters.openlist?.use302Direct) {
+            return {
+              mode: 'direct_url',
+              streamUrl: target.url,
+              fallbackProxyStreamUrl: proxyPath,
+              shareDeepUrl,
+              extractCode: source.extractCode,
+              provider: source.provider,
+              shareUrl: source.shareUrl,
+              resolvedAt: new Date().toISOString(),
+              expiresInSec: linkLifetime,
+              remoteFileName: file.name,
+              note: 'OpenList 302 直链播放（OAuth 自动续期 · 视频流量直连网盘 CDN，零服务器带宽）。',
+            };
+          }
+          return {
+            mode: 'proxy_stream',
+            streamUrl: proxyPath,
+            shareDeepUrl,
+            extractCode: source.extractCode,
+            provider: source.provider,
+            shareUrl: source.shareUrl,
+            resolvedAt: new Date().toISOString(),
+            expiresInSec: linkLifetime,
+            remoteFileName: file.name,
+            note: 'OpenList 自动续期流式播放（不占用本地硬盘）。',
+          };
+        } catch {
+          // Fall through to Baidu M3U8 or graceful share_redirect degradation.
+        }
+      }
+
+      // 2b. Baidu official /api/streaming & /share/streaming M3U8 playlist (only ~8KB fetched by server, TS segments direct or auto-fallback signed proxy on CORS).
+      if (canM3u8) {
+        try {
+          await this.fetchM3u8(entry, file);
+          return {
+            mode: 'hls_m3u8',
+            streamUrl: hlsPath,
+            fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
+            shareDeepUrl,
+            extractCode: source.extractCode,
+            provider: source.provider,
+            shareUrl: source.shareUrl,
+            resolvedAt: new Date().toISOString(),
+            expiresInSec: m3u8Lifetime,
+            remoteFileName: file.name,
+            note: '百度 M3U8 流畅播放（HLS 站内无缝解码，不占用服务器本地硬盘）。',
+          };
+        } catch (err) {
+          console.warn(`[stream] Baidu M3U8 fallback for ${source.id}/${file.id}:`, (err as Error)?.message || err);
+          // Gracefully degrade below so learners never hit a broken black screen when Cookie expires.
+        }
+      }
+
+      // 2c. Non-Baidu cloud drives (Quark / UC / Aliyun / 123Pan) with native credentials: auto-pick HLS or CDN direct URL with proxy fallback.
+      if (source.provider !== 'baidu' && canStream) {
+        try {
+          const target = await this.link(entry, file);
+          if (/\.m3u8(?:\?|$)/i.test(target.url)) {
+            return {
+              mode: 'hls_m3u8',
+              streamUrl: hlsPath,
+              fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
+              shareDeepUrl,
+              extractCode: source.extractCode,
+              provider: source.provider,
+              shareUrl: source.shareUrl,
+              resolvedAt: new Date().toISOString(),
+              expiresInSec: m3u8Lifetime,
+              remoteFileName: file.name,
+              note: '已自动选择网盘 M3U8 转码流播放（HLS 分片直连网盘 CDN）。',
+            };
+          }
+          return {
+            mode: 'direct_url',
+            streamUrl: target.url,
+            fallbackProxyStreamUrl: proxyPath,
+            shareDeepUrl,
+            extractCode: source.extractCode,
+            provider: source.provider,
+            shareUrl: source.shareUrl,
+            resolvedAt: new Date().toISOString(),
+            expiresInSec: linkLifetime,
+            remoteFileName: file.name,
+            note: '已自动选择该网盘 CDN 直链播放（遇防盗链或跨域自动切换分段代理）。',
+          };
+        } catch {
+          // Gracefully degrade to share_redirect below.
+        }
+      }
+
+      return {
+        mode: 'share_redirect',
+        streamUrl: shareDeepUrl,
+        shareDeepUrl,
+        extractCode: source.extractCode,
+        provider: source.provider,
+        shareUrl: source.shareUrl,
+        resolvedAt: new Date().toISOString(),
+        expiresInSec: 0,
+        remoteFileName: file.name,
+        note: '当前网盘尚未配置登录凭证或挂载，已自动切换为网页转链直达原网盘播放；在管理后台配置该网盘后即可自动站内直播。',
+      };
+    }
+
+    // Mode 3: Direct CDN URL mode (zero server bandwidth).
+    if (!demo && preferredMode === 'direct_url') {
+      if (canStream) {
+        try {
+          const target = await this.link(entry, file);
+          return {
+            mode: 'direct_url',
+            streamUrl: target.url,
+            fallbackProxyStreamUrl: proxyPath,
+            shareDeepUrl,
+            extractCode: source.extractCode,
+            provider: source.provider,
+            shareUrl: source.shareUrl,
+            resolvedAt: new Date().toISOString(),
+            expiresInSec: linkLifetime,
+            remoteFileName: file.name,
+            note: '网盘直链模式（视频流直接走网盘 CDN，不消耗本服务器视频带宽）。',
+          };
+        } catch {
+          // Gracefully degrade to share redirect if direct URL resolution fails.
+        }
+      }
+      return {
+        mode: 'share_redirect',
+        streamUrl: shareDeepUrl,
+        shareDeepUrl,
+        extractCode: source.extractCode,
+        provider: source.provider,
+        shareUrl: source.shareUrl,
+        resolvedAt: new Date().toISOString(),
+        expiresInSec: 0,
+        remoteFileName: file.name,
+        note: '当前分享源未配置直链凭证，已自动切换为网页转链直达网盘播放（零服务器带宽负载）。',
+      };
+    }
+
+    if (canStream) {
+      try {
+        await this.link(entry, file);
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 410) throw err;
+        if (preferredMode !== 'proxy_stream' && !demo) {
+          return {
+            mode: 'share_redirect',
+            streamUrl: shareDeepUrl,
+            shareDeepUrl,
+            extractCode: source.extractCode,
+            provider: source.provider,
+            shareUrl: source.shareUrl,
+            resolvedAt: new Date().toISOString(),
+            expiresInSec: 0,
+            remoteFileName: file.name,
+            note: '尚未完成网盘扫码/挂载，已自动切换为网页转链直达原网盘播放；在管理后台扫码登录百度网盘后即可站内直接播放。',
+          };
+        }
+        throw err;
+      }
+    }
+    return {
+      mode: canStream ? 'proxy_stream' : 'demo_canvas', streamUrl: canStream ? proxyPath : '',
+      shareDeepUrl,
+      extractCode: demo ? undefined : source.extractCode,
+      provider: source.provider, shareUrl: source.shareUrl, resolvedAt: new Date().toISOString(),
+      expiresInSec: canStream ? linkLifetime : 0, remoteFileName: file.name,
+      note: canStream
+        ? '通过站端按需解析网盘直链，支持分段播放。'
+        : '当前为演示目录，使用课件画布播放。',
+    };
+  }
+
+  async serveM3u8(req: Request, res: Response) {
+    this.checkRate(req);
+    const entry = bySource(this.store.data, String(req.params.sourceId));
+    const file = byId(entry.files, String(req.params.remoteFileId), '远端文件');
+    const expectedV = fileVersion(entry, file);
+    if (req.query.v !== undefined && req.query.v !== expectedV) {
+      throw new ApiError(409, '该视频文件已更新，请重新获取播放地址');
+    }
+    const playlist = await this.fetchM3u8(entry, file);
+    const proxySegments = req.query.proxySegments === '1';
+    const body = this.rewriteM3u8(playlist, proxySegments);
+    res
+      .status(200)
+      .set({
+        'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+        'Cache-Control': 'private, no-store',
+        'X-Accel-Buffering': 'no',
+      })
+      .send(body);
+  }
+
+  async pipeHlsSegment(req: Request, res: Response) {
+    this.checkRate(req);
+    const token = typeof req.query.t === 'string' ? req.query.t : '';
+    if (!token) throw deny();
+    const { url, referer } = this.verifySegment(token);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    res.once('close', abort);
+    let upstream: IncomingMessage | undefined;
+    try {
+      upstream = await openStream({ url, referer }, req, controller.signal, this.allow);
+      if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
+        throw new ApiError(502, '网盘分片拉取失败');
+      }
+      res.status(upstream.statusCode);
+      const ct = upstream.headers['content-type'] || 'video/mp2t';
+      res.set({
+        'Content-Type': ct,
+        'Cache-Control': 'private, max-age=60',
+        'X-Accel-Buffering': 'no',
+      });
+      if (upstream.headers['content-length']) {
+        res.setHeader('Content-Length', upstream.headers['content-length']);
+      }
+      await pipeline(upstream, res, { signal: controller.signal });
+    } catch (error) {
+      if (res.destroyed || controller.signal.aborted) return;
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(502, '无法拉取网盘 HLS 分片');
+    } finally {
+      res.off('close', abort);
+      upstream?.destroy();
+    }
+  }
+
+  async pipe(req: Request, res: Response) {
+    this.checkRate(req);
+    if (Object.keys(req.query).some(key => key !== 'v')) throw new ApiError(400, '代理仅支持已登记的选集');
+    const entry = bySource(this.store.data, String(req.params.sourceId));
+    const file = byId(entry.files, String(req.params.remoteFileId), '远端文件');
+    const expectedV = fileVersion(entry, file);
+    if (req.query.v !== undefined && req.query.v !== expectedV) {
+      throw new ApiError(409, '该视频文件已更新，请重新获取播放地址');
+    }
+    if (entry.source.liveMode === 'demo_fallback' || file.simulated) throw new ApiError(404, '演示选集使用画布播放');
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const currentActive = this.activeStreamsByIp.get(ip) ?? 0;
+    if (!this.rateLimitDisabled && currentActive >= maxConcurrentStreamsPerIp) {
+      throw new ApiError(429, '同时播放的视频流数量已达上限');
+    }
+    this.activeStreamsByIp.set(ip, currentActive + 1);
+    const range = parseRange(req.headers.range);
+    const controller = new AbortController();
+    const abort = () => controller.abort();
+    res.once('close', abort);
+    let upstream: IncomingMessage | undefined;
+    try {
+      const target = await this.link(entry, file);
+      upstream = await openStream(target, req, controller.signal, this.allow);
+      if ([401, 403, 410].includes(upstream.statusCode ?? 0)) {
+        upstream.destroy();
+        const fresh = await this.link(entry, file, target);
+        upstream = await openStream(fresh, req, controller.signal, this.allow);
+      }
+      const body = applyResponseHeaders(upstream, res, range);
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      await pipeline(body, res, { signal: controller.signal });
+    } catch (error) {
+      if (res.destroyed || controller.signal.aborted) return;
+      if (error instanceof ApiError) throw error;
+      throw new ApiError(502, '无法连接网盘播放地址');
+    } finally {
+      const remaining = (this.activeStreamsByIp.get(ip) ?? 1) - 1;
+      if (remaining > 0) this.activeStreamsByIp.set(ip, remaining);
+      else this.activeStreamsByIp.delete(ip);
+      res.off('close', abort);
+      upstream?.destroy();
+    }
+  }
+}

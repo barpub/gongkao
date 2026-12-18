@@ -1,0 +1,47 @@
+# Nginx 反向代理示例（支持 SSE 实时推送、视频 Range 分片代理与 HTTPS）
+# 将 kaogong.example.com 替换为你的域名，放到 /etc/nginx/sites-available/kaogong.conf 后启用。
+
+server {
+    listen 80;
+    server_name kaogong.example.com;
+
+    client_max_body_size 20m;
+
+    # SSE 实时同步接口：必须关闭缓冲并延长读超时
+    location /api/events/stream {
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Connection "";
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_cache off;
+        proxy_read_timeout 3600s;
+        chunked_transfer_encoding off;
+    }
+
+    # 视频流 / HLS 分片代理：关闭缓冲以降低首帧延迟和内存占用
+    location /api/stream/ {
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_buffering off;
+        proxy_request_buffering off;
+        proxy_read_timeout 600s;
+    }
+
+    # 前端 SPA + 其他 API
+    location / {
+        proxy_pass http://127.0.0.1:3001;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+    }
+}

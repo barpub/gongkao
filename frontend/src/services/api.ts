@@ -1,0 +1,724 @@
+import type {
+  AnalyticsSummary,
+  BaiduM3u8Quality,
+  CloudConfigView,
+  CloudProvider,
+  Course,
+  CourseQuestion,
+  EmbeddedOpenlistStatus,
+  Episode,
+  ExamNote,
+  ExamPaperCollection,
+  NoteTag,
+  ParseTask,
+  PlaybackMode,
+  ShareLinkGroup,
+  ShareSource,
+  ShareUpdatedEvent,
+  ShenlunMaterialPage,
+  StreamInfo,
+  UserProfile,
+  WatchHistoryItem,
+  WrongQuestionItem,
+} from '../types';
+
+const TOKEN_KEY = 'kaogong_auth_token';
+let unauthorizedListener: (() => void) | null = null;
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedListener = handler;
+}
+
+export function getAuthToken(): string | null {
+  return localStorage.getItem(TOKEN_KEY);
+}
+
+export function setAuthToken(token: string | null) {
+  if (token) localStorage.setItem(TOKEN_KEY, token);
+  else localStorage.removeItem(TOKEN_KEY);
+}
+
+async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  const token = getAuthToken();
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(init?.headers as Record<string, string> | undefined),
+  };
+  if (token) {
+    headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  const res = await fetch(path, { ...init, headers });
+  if (!res.ok) {
+    let msg = `请求失败 (${res.status})`;
+    try {
+      const err = await res.json();
+      if (err?.error || err?.message) msg = err.error || err.message;
+    } catch {
+      // ignore non-json error body
+    }
+    // H6: Expired or revoked session token must be cleared immediately.
+    if (res.status === 401 && token && !path.startsWith('/api/auth/')) {
+      setAuthToken(null);
+      unauthorizedListener?.();
+    }
+    throw new Error(msg);
+  }
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  // Auth & User
+  sendLoginCode(phone: string) {
+    return request<{ ok: boolean; demoCode?: string }>('/api/auth/send-code', {
+      method: 'POST',
+      body: JSON.stringify({ phone }),
+    });
+  },
+  login(phone: string, code: string) {
+    return request<{ token: string; user: UserProfile; isAdmin?: boolean }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ phone, code }),
+    });
+  },
+  adminLogin(phone: string, password: string) {
+    return request<{ token: string; user: UserProfile; isAdmin: boolean }>('/api/auth/admin-login', {
+      method: 'POST',
+      body: JSON.stringify({ phone, password }),
+    });
+  },
+  logout() {
+    return request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+  },
+  getMe() {
+    return request<{ user: UserProfile; isAdmin?: boolean }>('/api/user/me');
+  },
+  updateProfile(payload: Partial<Pick<UserProfile, 'nickname' | 'examGoal' | 'autoSync'>>) {
+    return request<{ user: UserProfile }>('/api/user/profile', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  getUserBackup() {
+    return request<Record<string, unknown>>('/api/user/backup');
+  },
+
+  // Courses & Zero-Local-Storage Streaming
+  listCourses(params?: {
+    exam?: string;
+    subject?: string;
+    module?: string;
+    q?: string;
+    seriesOnly?: boolean;
+    compact?: boolean;
+    sort?: string;
+  }) {
+    const sp = new URLSearchParams();
+    if (params?.exam && params.exam !== 'all') sp.set('exam', params.exam);
+    if (params?.subject && params.subject !== '全部科目') sp.set('subject', params.subject);
+    if (params?.module && params.module !== '全部模块') sp.set('module', params.module);
+    if (params?.q) sp.set('q', params.q);
+    if (params?.seriesOnly) sp.set('seriesOnly', 'true');
+    if (params?.compact) sp.set('compact', 'true');
+    if (params?.sort) sp.set('sort', params.sort);
+    const qs = sp.toString();
+    return request<{ items: Course[]; total: number }>(`/api/courses${qs ? `?${qs}` : ''}`);
+  },
+  getCourse(courseId: string) {
+    return request<{ course: Course }>(`/api/courses/${encodeURIComponent(courseId)}`);
+  },
+  listPapers(params?: { exam?: string; provider?: string; year?: string; q?: string; compact?: boolean }) {
+    const sp = new URLSearchParams();
+    if (params?.exam && params.exam !== 'all') sp.set('exam', params.exam);
+    if (params?.provider && params.provider !== 'all') sp.set('provider', params.provider);
+    if (params?.year && params.year !== 'all') sp.set('year', params.year);
+    if (params?.q) sp.set('q', params.q);
+    if (params?.compact) sp.set('compact', 'true');
+    const qs = sp.toString();
+    return request<{ items: ExamPaperCollection[]; total: number; totalFiles: number }>(`/api/papers${qs ? `?${qs}` : ''}`);
+  },
+  getPaper(paperId: string) {
+    return request<{ paper: ExamPaperCollection }>(`/api/papers/${encodeURIComponent(paperId)}`);
+  },
+  listAdminPapers(q?: string) {
+    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+    return request<{ items: ExamPaperCollection[]; total: number; totalFiles: number }>(`/api/admin/papers${qs}`);
+  },
+  updateAdminPaper(
+    paperId: string,
+    payload: { published?: boolean; pinned?: boolean; title?: string; examCategory?: string; subjectLabel?: string }
+  ) {
+    return request<{ paper: ExamPaperCollection }>(`/api/admin/papers/${encodeURIComponent(paperId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteAdminPaper(paperId: string) {
+    return request<{ ok: boolean }>(`/api/admin/papers/${encodeURIComponent(paperId)}`, { method: 'DELETE' });
+  },
+  getEpisodeStreamInfo(courseId: string, episodeId: string) {
+    return request<StreamInfo>(
+      `/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/stream-info`
+    );
+  },
+  transferHandout(courseId: string, episodeId: string, provider: CloudProvider | 'local') {
+    return request<{
+      ok: boolean;
+      provider: string;
+      transferUrl: string;
+      extractCode?: string;
+      fileName: string;
+      message: string;
+    }>(
+      `/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/handout-transfer`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ provider }),
+      }
+    );
+  },
+
+  // Watch History
+  listHistory() {
+    return request<{ items: WatchHistoryItem[] }>('/api/history');
+  },
+  saveHistory(payload: {
+    courseId: string;
+    episodeId: string;
+    currentSec: number;
+    durationSec: number;
+    lastQuestionLabel: string;
+    handoutSaved?: boolean;
+  }) {
+    return request<{ item: WatchHistoryItem }>('/api/history', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteHistory(id: string) {
+    return request<{ ok: boolean }>(`/api/history/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  clearHistory() {
+    return request<{ ok: boolean }>('/api/history', { method: 'DELETE' });
+  },
+
+  // Exam Notes (kaogong-notes/v1)
+  listNotes(params?: { courseId?: string; episodeId?: string; tag?: string; q?: string }) {
+    const sp = new URLSearchParams();
+    if (params?.courseId) sp.set('courseId', params.courseId);
+    if (params?.episodeId) sp.set('episodeId', params.episodeId);
+    if (params?.tag && params.tag !== 'all') sp.set('tag', params.tag);
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    return request<{ items: ExamNote[] }>(`/api/notes${qs ? `?${qs}` : ''}`);
+  },
+  createNote(payload: {
+    courseId: string;
+    episodeId: string;
+    timestampSec: number;
+    questionId: number;
+    tag: NoteTag;
+    content: string;
+  }) {
+    return request<{ item: ExamNote }>('/api/notes', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteNote(id: string) {
+    return request<{ ok: boolean }>(`/api/notes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  importNotes(payload: unknown) {
+    return request<{ importedCount: number; items: ExamNote[] }>('/api/notes/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  transferNotes(payload: { provider: CloudProvider; courseId?: string; episodeId?: string }) {
+    return request<{
+      ok: boolean;
+      provider: CloudProvider;
+      transferUrl: string;
+      fileName: string;
+      noteCount: number;
+      payload: Record<string, unknown>;
+    }>('/api/notes/transfer', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  // Wrongbook
+  listWrongbook(params?: { subject?: string; onlyUnmastered?: boolean; q?: string }) {
+    const sp = new URLSearchParams();
+    if (params?.subject && params.subject !== 'all') sp.set('subject', params.subject);
+    if (params?.onlyUnmastered) sp.set('onlyUnmastered', 'true');
+    if (params?.q) sp.set('q', params.q);
+    const qs = sp.toString();
+    return request<{
+      items: WrongQuestionItem[];
+      stats: { total: number; mastered: number; byModule: Record<string, number> };
+    }>(`/api/wrongbook${qs ? `?${qs}` : ''}`);
+  },
+  addWrongbook(payload: Omit<WrongQuestionItem, 'id' | 'createdAt'>) {
+    return request<{ item: WrongQuestionItem }>('/api/wrongbook', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateWrongbook(id: string, payload: { mastered?: boolean; note?: string }) {
+    return request<{ item: WrongQuestionItem }>(`/api/wrongbook/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteWrongbook(id: string) {
+    return request<{ ok: boolean }>(`/api/wrongbook/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+
+  // Public lightweight analytics (no user login required)
+  trackEvent(payload: {
+    type: 'video_play' | 'share_open' | 'handout_transfer' | 'note_transfer';
+    courseId: string;
+    episodeId?: string;
+    provider?: string;
+  }) {
+    return request<{ ok: boolean }>('/api/analytics/event', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }).catch(() => ({ ok: false }));
+  },
+
+  // Admin: Cloud Config (OpenList + Baidu M3U8 + 5大网盘融合配置), Analytics, Live Course Control & Calibration
+  getCloudConfig() {
+    return request<{ config: CloudConfigView }>('/api/admin/cloud-config');
+  },
+  updateCloudConfig(payload: {
+    openlistBaseUrl?: string;
+    openlistToken?: string;
+    openlistRoot?: string;
+    openlistPassword?: string;
+    openlistUse302?: boolean;
+    baiduCookie?: string;
+    quarkCookie?: string;
+    ucCookie?: string;
+    aliyunCookie?: string;
+    aliyunAccessToken?: string;
+    pan123Cookie?: string;
+    pan123AccessToken?: string;
+    activeProvider?: CloudProvider;
+    enabledProviders?: CloudProvider[];
+    baiduM3u8Quality?: BaiduM3u8Quality;
+    baiduPublicList?: boolean;
+    defaultPlaybackMode?: PlaybackMode;
+    applyModeToAll?: boolean;
+  }) {
+    return request<{ ok: boolean; config: CloudConfigView; updatedCount: number }>('/api/admin/cloud-config', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+  startBaiduQrLogin() {
+    return request<{ sign: string; qrImageDataUrl: string; expiresInSec: number }>('/api/admin/cloud/baidu-qr/start', {
+      method: 'POST',
+    });
+  },
+  pollBaiduQrLogin(sign: string) {
+    return request<{
+      status: 'waiting' | 'scanned' | 'confirmed' | 'expired';
+      message: string;
+      config?: CloudConfigView;
+    }>(`/api/admin/cloud/baidu-qr/poll?sign=${encodeURIComponent(sign)}`);
+  },
+  testOpenlistConnection() {
+    return request<{ ok: boolean; entryCount: number; message: string }>('/api/admin/cloud-config/test-openlist', {
+      method: 'POST',
+    });
+  },
+  getEmbeddedOpenlistStatus() {
+    return request<EmbeddedOpenlistStatus>('/api/admin/openlist/status');
+  },
+  controlEmbeddedOpenlist(action: 'start' | 'stop' | 'restart') {
+    return request<EmbeddedOpenlistStatus>(`/api/admin/openlist/${action}`, { method: 'POST' });
+  },
+  mountEmbeddedBaidu(payload: {
+    mountPath: string;
+    refreshToken: string;
+    rootFolderPath?: string;
+    downloadApi?: 'official' | 'crack' | 'crack_video';
+    remark?: string;
+  }) {
+    return request<{ ok: boolean; id: number; mountPath: string; status: EmbeddedOpenlistStatus }>(
+      '/api/admin/openlist/mount-baidu',
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+  mountEmbeddedProvider(payload: {
+    provider: CloudProvider;
+    mountPath: string;
+    cookie?: string;
+    refreshToken?: string;
+    username?: string;
+    password?: string;
+    shareKey?: string;
+    sharePassword?: string;
+    rootFolder?: string;
+    downloadApi?: 'official' | 'crack' | 'crack_video';
+    remark?: string;
+    setActive?: boolean;
+  }) {
+    return request<{
+      ok: boolean;
+      id: number;
+      mountPath: string;
+      driver?: string;
+      status: EmbeddedOpenlistStatus;
+      config?: CloudConfigView;
+    }>('/api/admin/openlist/mount-provider', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteEmbeddedStorage(id: number) {
+    return request<{ ok: boolean; status: EmbeddedOpenlistStatus }>(
+      `/api/admin/openlist/storages/${encodeURIComponent(String(id))}`,
+      { method: 'DELETE' }
+    );
+  },
+  listShareGroups() {
+    return request<{
+      groups: ShareLinkGroup[];
+      demoCount: number;
+      errorCount: number;
+      totalCourses: number;
+    }>('/api/admin/share-groups');
+  },
+  replaceShareGroup(payload: {
+    oldShareUrl: string;
+    newShareUrl: string;
+    provider?: CloudProvider;
+    extractCode?: string;
+  }) {
+    return request<{ ok: boolean; updatedCourses: number; shareUrl: string; extractCode?: string }>(
+      '/api/admin/share-groups/replace',
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+  deleteShareGroup(payload: {
+    shareUrl?: string;
+    mode?: 'demo_fallback' | 'error';
+    courseIds?: string[];
+  }) {
+    return request<{ ok: boolean; removedCourses: number; removedEpisodes: number }>(
+      '/api/admin/share-groups/delete',
+      { method: 'POST', body: JSON.stringify(payload) }
+    );
+  },
+  checkShareGroups(payload?: {
+    shareUrl?: string;
+    autoHideInvalid?: boolean;
+    autoDeleteInvalid?: boolean;
+  }) {
+    return request<{
+      ok: boolean;
+      checked: number;
+      valid: number;
+      invalid: number;
+      details: Array<{
+        shareUrl: string;
+        provider: CloudProvider;
+        courseCount: number;
+        valid: boolean;
+        message: string;
+        action?: 'hidden' | 'deleted';
+      }>;
+    }>('/api/admin/share-groups/check', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    });
+  },
+  startSmartImport(payload: { rawText: string; playbackMode?: PlaybackMode }) {
+    return request<{
+      job: {
+        jobId: string;
+        status: 'running' | 'done' | 'error';
+        provider: CloudProvider;
+        shareUrl: string;
+        extractCode?: string;
+        phase: string;
+        scannedFolders: number;
+        discoveredBranches: number;
+        importedCourses: number;
+        updatedCourses: number;
+        importedEpisodes: number;
+        totalHandouts: number;
+        matchedEpisodes: number;
+        branches: Array<{
+          title: string;
+          institution: string;
+          year: string;
+          examCategory: string;
+          subjectLabel: string;
+          folderPath: string;
+          episodeCount: number;
+          handoutCount: number;
+          matchedEpisodes: number;
+        }>;
+        startedAt: string;
+        finishedAt?: string;
+        error?: string;
+      };
+    }>('/api/admin/smart-import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  getSmartImportJob(jobId: string) {
+    return request<{
+      job: {
+        jobId: string;
+        status: 'running' | 'done' | 'error';
+        provider: CloudProvider;
+        shareUrl: string;
+        extractCode?: string;
+        phase: string;
+        scannedFolders: number;
+        discoveredBranches: number;
+        importedCourses: number;
+        updatedCourses: number;
+        importedEpisodes: number;
+        totalHandouts: number;
+        matchedEpisodes: number;
+        branches: Array<{
+          title: string;
+          institution: string;
+          year: string;
+          examCategory: string;
+          subjectLabel: string;
+          folderPath: string;
+          episodeCount: number;
+          handoutCount: number;
+          matchedEpisodes: number;
+        }>;
+        startedAt: string;
+        finishedAt?: string;
+        error?: string;
+      };
+    }>(`/api/admin/smart-import/${encodeURIComponent(jobId)}`);
+  },
+  getDailySyncStatus() {
+    return request<{
+      dailySync: {
+        enabled: boolean;
+        schedule: string;
+        hour: number;
+        minute: number;
+        tzOffsetHours: number;
+        nextRunAt: string | null;
+        running: boolean;
+        lastRunAt?: string;
+        lastTrigger?: 'scheduled' | 'manual';
+        lastSummary?: string;
+        lastResults: Array<{
+          provider: CloudProvider;
+          shareUrl: string;
+          status: 'updated' | 'unchanged' | 'purged' | 'error';
+          newCourses: number;
+          updatedCourses: number;
+          purgedCourses: number;
+          totalEpisodes: number;
+          message: string;
+        }>;
+      };
+    }>('/api/admin/daily-sync/status');
+  },
+  triggerDailySync() {
+    return request<{
+      dailySync: {
+        enabled: boolean;
+        schedule: string;
+        hour: number;
+        minute: number;
+        tzOffsetHours: number;
+        nextRunAt: string | null;
+        running: boolean;
+        lastRunAt?: string;
+        lastTrigger?: 'scheduled' | 'manual';
+        lastSummary?: string;
+        lastResults: Array<{
+          provider: CloudProvider;
+          shareUrl: string;
+          status: 'updated' | 'unchanged' | 'purged' | 'error';
+          newCourses: number;
+          updatedCourses: number;
+          purgedCourses: number;
+          totalEpisodes: number;
+          message: string;
+        }>;
+      };
+    }>('/api/admin/daily-sync/run', { method: 'POST' });
+  },
+  getAdminAnalytics() {
+    return request<AnalyticsSummary>('/api/admin/analytics');
+  },
+  listAdminCourses(q?: string) {
+    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+    return request<{ items: Course[]; total: number }>(`/api/admin/courses${qs}`);
+  },
+  updateCourseControl(
+    courseId: string,
+    payload: {
+      published?: boolean;
+      pinned?: boolean;
+      playbackMode?: PlaybackMode;
+      title?: string;
+      examCategory?: string;
+      module?: string;
+      teacher?: string;
+    }
+  ) {
+    return request<{ course: Course; summary: string }>(
+      `/api/admin/courses/${encodeURIComponent(courseId)}/control`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  deleteSource(id: string) {
+    return request<{ ok: boolean }>(`/api/admin/sources/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  },
+  listSources() {
+    return request<{ items: ShareSource[] }>('/api/admin/sources');
+  },
+  createSource(payload: {
+    title: string;
+    examCategory: string;
+    subject: 'xingce' | 'shenlun';
+    subjectLabel: string;
+    module: string;
+    teacher: string;
+    provider: CloudProvider;
+    shareUrl: string;
+    extractCode?: string;
+    folderPath?: string;
+    playbackMode?: PlaybackMode;
+    published?: boolean;
+    pinned?: boolean;
+    handoutLinks?: { provider: CloudProvider; url: string; extractCode?: string }[];
+  }) {
+    return request<{ source: ShareSource; course: Course; task: ParseTask }>('/api/admin/sources', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  updateSource(
+    id: string,
+    payload: {
+      provider?: CloudProvider;
+      shareUrl?: string;
+      extractCode?: string;
+      folderPath?: string;
+      simulateNewEpisodeTitle?: string;
+    }
+  ) {
+    return request<{ source: ShareSource; course: Course; changed: boolean; changeSummary: string }>(
+      `/api/admin/sources/${encodeURIComponent(id)}`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+  syncSource(id: string) {
+    return request<{ source: ShareSource; course: Course; changed: boolean; changeSummary: string }>(
+      `/api/admin/sources/${encodeURIComponent(id)}/sync`,
+      { method: 'POST' }
+    );
+  },
+  listTasks() {
+    return request<{ items: ParseTask[] }>('/api/admin/tasks');
+  },
+  saveCalibratedQuestions(
+    courseId: string,
+    episodeId: string,
+    payload: { questions: CourseQuestion[]; materials?: ShenlunMaterialPage[] }
+  ) {
+    return request<{ episode: Episode }>(
+      `/api/admin/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/questions`,
+      {
+        method: 'PUT',
+        body: JSON.stringify(payload),
+      }
+    );
+  },
+};
+
+export function subscribeShareEvents(
+  onShareUpdated: (ev: ShareUpdatedEvent) => void,
+  onStatusChange?: (connected: boolean) => void,
+  onReconnect?: () => void
+): () => void {
+  let es: EventSource | null = null;
+  let retryTimer: number | null = null;
+  let disposed = false;
+  let hasConnectedOnce = false;
+  let lastEventId = '';
+
+  const connect = () => {
+    if (disposed) return;
+    const url = lastEventId
+      ? `/api/events/stream?lastEventId=${encodeURIComponent(lastEventId)}`
+      : '/api/events/stream';
+    es = new EventSource(url);
+    es.onopen = () => {
+      onStatusChange?.(true);
+      if (hasConnectedOnce) {
+        onReconnect?.();
+      }
+      hasConnectedOnce = true;
+    };
+    es.addEventListener('connected', (e) => {
+      try {
+        const meta = JSON.parse((e as MessageEvent).data) as { lastEventId?: number };
+        if (typeof meta.lastEventId === 'number' && lastEventId === '') {
+          lastEventId = String(meta.lastEventId);
+        }
+      } catch {
+        // ignore
+      }
+    });
+    es.addEventListener('share_updated', (e) => {
+      const me = e as MessageEvent;
+      if (me.lastEventId) lastEventId = me.lastEventId;
+      try {
+        const data = JSON.parse(me.data) as ShareUpdatedEvent;
+        onShareUpdated(data);
+      } catch {
+        // ignore malformed event
+      }
+    });
+    es.onerror = () => {
+      onStatusChange?.(false);
+      es?.close();
+      if (!disposed) {
+        retryTimer = window.setTimeout(connect, 3500);
+      }
+    };
+  };
+
+  connect();
+
+  return () => {
+    disposed = true;
+    if (retryTimer) window.clearTimeout(retryTimer);
+    es?.close();
+  };
+}
+
+export function formatTime(sec: number): string {
+  const safe = Math.max(0, Math.floor(sec));
+  const m = Math.floor(safe / 60);
+  const s = safe % 60;
+  return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
