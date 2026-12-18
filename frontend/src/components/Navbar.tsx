@@ -38,14 +38,26 @@ export const Navbar: React.FC = () => {
           </Link>
 
           <nav className="hidden md:flex items-center gap-5 text-xs font-medium">
-            <Link to="/" className={navItemClass(location.pathname === '/')}>
+            <Link
+              to="/"
+              className={navItemClass(location.pathname === '/' && !location.search.includes('tab='))}
+            >
               首页
             </Link>
             <Link to="/watch/c1" className={navItemClass(location.pathname.startsWith('/watch'))}>
               播放页
             </Link>
-            <Link to="/papers" className={navItemClass(location.pathname === '/papers')}>
+            <Link
+              to="/?tab=真题区"
+              className={navItemClass(location.pathname === '/papers' || decodeURIComponent(location.search).includes('tab=真题区'))}
+            >
               真题区
+            </Link>
+            <Link
+              to="/?tab=讲义区"
+              className={navItemClass(decodeURIComponent(location.search).includes('tab=讲义区'))}
+            >
+              讲义区
             </Link>
             <Link to="/wrongbook" className={`${navItemClass(location.pathname === '/wrongbook')} flex items-center gap-1`}>
               <span>错题本</span>
@@ -121,8 +133,11 @@ export const Navbar: React.FC = () => {
         <Link to="/watch/c1" className={location.pathname.startsWith('/watch') ? 'text-[#FB7299] font-semibold' : 'text-[#61666D]'}>
           播放页
         </Link>
-        <Link to="/papers" className={location.pathname === '/papers' ? 'text-[#FB7299] font-semibold' : 'text-[#61666D]'}>
+        <Link to="/?tab=真题区" className={location.pathname === '/papers' || decodeURIComponent(location.search).includes('tab=真题区') ? 'text-[#FB7299] font-semibold' : 'text-[#61666D]'}>
           真题区
+        </Link>
+        <Link to="/?tab=讲义区" className={decodeURIComponent(location.search).includes('tab=讲义区') ? 'text-[#00AEEC] font-semibold' : 'text-[#61666D]'}>
+          讲义区
         </Link>
         <Link to="/wrongbook" className={location.pathname === '/wrongbook' ? 'text-[#FB7299] font-semibold' : 'text-[#61666D]'}>
           错题本

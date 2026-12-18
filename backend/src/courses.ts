@@ -7,6 +7,7 @@ import { pollBaiduQrLogin, startBaiduQrLogin } from './baidu-qr.js';
 import { handoutMeta } from './catalog.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
 import type { EmbeddedOpenlist } from './embedded-openlist.js';
+import { locateNearbyHandouts, queryHandoutLibrary, queryPaperFiles } from './library.js';
 import { ApiError, byCourse, bySource, findEpisode, publicCourse, publicPaper, purgeCourses, purgePapersByShareUrl, type Database } from './model.js';
 import { SmartShareImporter } from './smart-import.js';
 import type { SseHub } from './sse.js';
@@ -187,6 +188,35 @@ export function courseRoutes(
       return compact ? { ...safe, files: safe.files.slice(0, 6) } : safe;
     });
     res.json({ items, total: items.length, totalFiles });
+  });
+
+  // 公开真题区：按考试类型 × 地区 × 年份检索真题卷 PDF（不显示视频）
+  router.get('/papers/files', (req, res) => {
+    const examType = queryText(req.query.examType);
+    const region = queryText(req.query.region);
+    const year = queryText(req.query.year);
+    const q = queryText(req.query.q);
+    const page = Number(req.query.page) || 1;
+    const pageSize = Number(req.query.pageSize) || 40;
+    res.json(queryPaperFiles(store.data, { examType, region, year, q, page, pageSize }));
+  });
+
+  // 公开讲义区：按机构/名师 × 视频分类 × 所属课程汇总全部讲义（防止找不到视频的讲义）
+  router.get('/handouts/library', (req, res) => {
+    const institution = queryText(req.query.institution);
+    const examCategory = queryText(req.query.examCategory);
+    const subject = queryText(req.query.subject);
+    const courseId = queryText(req.query.courseId);
+    const q = queryText(req.query.q);
+    const page = Number(req.query.page) || 1;
+    const pageSize = Number(req.query.pageSize) || 40;
+    res.json(queryHandoutLibrary(store.data, { institution, examCategory, subject, courseId, q, page, pageSize }));
+  });
+
+  // 按视频位置寻找讲义 + 视频所在目录转存直链
+  router.get('/courses/:courseId/episodes/:episodeId/nearby-handouts', (req, res) => {
+    const q = queryText(req.query.q);
+    res.json(locateNearbyHandouts(store.data, req.params.courseId, req.params.episodeId, q));
   });
 
   router.get('/papers/:paperId', (req, res) => {

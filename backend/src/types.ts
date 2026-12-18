@@ -353,3 +353,110 @@ export interface AnalyticsSummary {
   topCourses: AnalyticsCourseStat[];
   recentEvents: AnalyticsRecentEvent[];
 }
+
+export interface FacetCount {
+  label: string;
+  count: number;
+}
+
+export interface PaperFileIndexItem {
+  id: string;
+  collectionId: string;
+  collectionTitle: string;
+  name: string;
+  ext: string;
+  size: number;
+  examType: string;
+  region: string;
+  year: string;
+  provider: CloudProvider;
+  shareUrl: string;
+  extractCode?: string;
+  transferUrl: string;
+  folderPath: string;
+}
+
+export interface PaperFilesResponse {
+  items: PaperFileIndexItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  facets: {
+    examTypes: FacetCount[];
+    regions: FacetCount[];
+    years: FacetCount[];
+  };
+}
+
+export interface HandoutLibraryItem {
+  id: string;
+  name: string;
+  ext: string;
+  size: number;
+  institution: string;
+  examCategory: string;
+  subjectLabel: string;
+  courseId?: string;
+  courseTitle: string;
+  relativeFolder: string;
+  fullPath: string;
+  provider: CloudProvider;
+  shareUrl: string;
+  extractCode?: string;
+  transferUrl: string;
+}
+
+export interface HandoutLibraryCourseFacet {
+  id: string;
+  title: string;
+  institution: string;
+  examCategory: string;
+  hasVideo: boolean;
+  count: number;
+}
+
+export interface HandoutLibraryResponse {
+  items: HandoutLibraryItem[];
+  total: number;
+  page: number;
+  pageSize: number;
+  facets: {
+    institutions: FacetCount[];
+    examCategories: FacetCount[];
+    subjects: FacetCount[];
+    courses: HandoutLibraryCourseFacet[];
+  };
+}
+
+export interface NearbyHandoutItem {
+  id: string;
+  name: string;
+  ext: string;
+  size: number;
+  relativeFolder: string;
+  fullPath: string;
+  transferUrl: string;
+  score: number;
+}
+
+export interface NearbyHandoutGroup {
+  relation: 'same_dir' | 'child_dir' | 'sibling_dir' | 'ancestor_dir' | 'course_other';
+  label: string;
+  items: NearbyHandoutItem[];
+}
+
+export interface NearbyHandoutsResponse {
+  courseId: string;
+  episodeId: string;
+  episodeTitle: string;
+  videoFileName: string;
+  videoDir: string;
+  videoRelativeDir: string;
+  provider: CloudProvider;
+  shareUrl: string;
+  extractCode?: string;
+  videoTransferUrl: string;
+  courseTransferUrl: string;
+  groups: NearbyHandoutGroup[];
+  totalHandouts: number;
+}

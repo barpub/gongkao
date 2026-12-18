@@ -9,7 +9,10 @@ import type {
   Episode,
   ExamNote,
   ExamPaperCollection,
+  HandoutLibraryResponse,
+  NearbyHandoutsResponse,
   NoteTag,
+  PaperFilesResponse,
   ParseTask,
   PlaybackMode,
   ShareLinkGroup,
@@ -155,6 +158,43 @@ export const api = {
   },
   deleteAdminPaper(paperId: string) {
     return request<{ ok: boolean }>(`/api/admin/papers/${encodeURIComponent(paperId)}`, { method: 'DELETE' });
+  },
+  listPaperFiles(params?: { examType?: string; region?: string; year?: string; q?: string; page?: number; pageSize?: number }) {
+    const sp = new URLSearchParams();
+    if (params?.examType && params.examType !== 'all') sp.set('examType', params.examType);
+    if (params?.region && params.region !== 'all') sp.set('region', params.region);
+    if (params?.year && params.year !== 'all') sp.set('year', params.year);
+    if (params?.q) sp.set('q', params.q);
+    if (params?.page) sp.set('page', String(params.page));
+    if (params?.pageSize) sp.set('pageSize', String(params.pageSize));
+    const qs = sp.toString();
+    return request<PaperFilesResponse>(`/api/papers/files${qs ? `?${qs}` : ''}`);
+  },
+  listHandoutLibrary(params?: {
+    institution?: string;
+    examCategory?: string;
+    subject?: string;
+    courseId?: string;
+    q?: string;
+    page?: number;
+    pageSize?: number;
+  }) {
+    const sp = new URLSearchParams();
+    if (params?.institution && params.institution !== 'all') sp.set('institution', params.institution);
+    if (params?.examCategory && params.examCategory !== 'all') sp.set('examCategory', params.examCategory);
+    if (params?.subject && params.subject !== 'all') sp.set('subject', params.subject);
+    if (params?.courseId && params.courseId !== 'all') sp.set('courseId', params.courseId);
+    if (params?.q) sp.set('q', params.q);
+    if (params?.page) sp.set('page', String(params.page));
+    if (params?.pageSize) sp.set('pageSize', String(params.pageSize));
+    const qs = sp.toString();
+    return request<HandoutLibraryResponse>(`/api/handouts/library${qs ? `?${qs}` : ''}`);
+  },
+  getEpisodeNearbyHandouts(courseId: string, episodeId: string, q?: string) {
+    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
+    return request<NearbyHandoutsResponse>(
+      `/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/nearby-handouts${qs}`
+    );
   },
   getEpisodeStreamInfo(courseId: string, episodeId: string) {
     return request<StreamInfo>(

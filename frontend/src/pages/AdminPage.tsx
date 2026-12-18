@@ -975,14 +975,6 @@ export const AdminPage: React.FC = () => {
             ② 分享视频实时调控 ({courses.length})
           </button>
           <button
-            onClick={() => setTab('papers')}
-            className={`px-3.5 py-1.5 rounded-lg font-semibold ${
-              tab === 'papers' ? 'bg-indigo-600 text-white' : 'bg-[#F1F2F3] text-[#61666D]'
-            }`}
-          >
-            真题区管理 ({papers.length})
-          </button>
-          <button
             onClick={() => setTab('cloud')}
             className={`px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 ${
               tab === 'cloud' ? 'bg-emerald-600 text-white' : 'bg-[#F1F2F3] text-[#61666D]'

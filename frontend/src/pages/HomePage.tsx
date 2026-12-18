@@ -4,6 +4,8 @@ import { Cloud, Play, RefreshCw } from 'lucide-react';
 import { api, formatTime } from '../services/api';
 import { useApp } from '../context/AppContext';
 import { HandoutTransferModal } from '../components/HandoutTransferModal';
+import { PapersZonePanel } from '../components/PapersZonePanel';
+import { HandoutsZonePanel } from '../components/HandoutsZonePanel';
 import { CLOUD_PROVIDER_META, type CloudProvider, type Course, type WatchHistoryItem } from '../types';
 
 const EXAM_CATEGORIES = [
@@ -14,6 +16,8 @@ const EXAM_CATEGORIES = [
   { id: '选调生', label: '选调生' },
   { id: '三支一扶', label: '三支一扶' },
   { id: '军队文职', label: '军队文职' },
+  { id: '真题区', label: '真题区' },
+  { id: '讲义区', label: '讲义区' },
 ];
 
 const EXAM_SUB_CONFIG: Record<string, { subjects: string[]; modules: string[] }> = {
@@ -55,11 +59,14 @@ const YEAR_FILTERS = [
 
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
+  const [searchParams, setSearchParams] = useSearchParams();
   const { user, subscribeShareUpdates, subscribeSseReconnect, showToast } = useApp();
   const reqSeqRef = useRef(0);
 
-  const [activeExam, setActiveExam] = useState('all');
+  const initialTab = searchParams.get('tab');
+  const [activeExam, setActiveExam] = useState(
+    initialTab && EXAM_CATEGORIES.some((c) => c.id === initialTab) ? initialTab : 'all'
+  );
   const [activeSubject, setActiveSubject] = useState('全部科目');
   const [activeModule, setActiveModule] = useState('全部模块');
   const [activeCollection, setActiveCollection] = useState('all');
@@ -80,9 +87,21 @@ export const HomePage: React.FC = () => {
 
   useEffect(() => {
     setKeyword(searchParams.get('q') || '');
+    const tab = searchParams.get('tab');
+    if (tab && EXAM_CATEGORIES.some((c) => c.id === tab)) {
+      setActiveExam(tab);
+    } else if (!tab && (activeExam === '真题区' || activeExam === '讲义区')) {
+      setActiveExam('all');
+    }
   }, [searchParams]);
 
+  const isSpecialZone = activeExam === '真题区' || activeExam === '讲义区';
+
   const loadData = useCallback(async () => {
+    if (activeExam === '真题区' || activeExam === '讲义区') {
+      setLoading(false);
+      return;
+    }
     const seq = ++reqSeqRef.current;
     setLoading(true);
     try {
@@ -133,6 +152,15 @@ export const HomePage: React.FC = () => {
     setActiveExam(id);
     setActiveSubject('全部科目');
     setActiveModule('全部模块');
+    const next = new URLSearchParams(searchParams);
+    if (id === '真题区' || id === '讲义区') {
+      next.set('tab', id);
+      if (id !== '讲义区') next.delete('courseId');
+    } else {
+      next.delete('tab');
+      next.delete('courseId');
+    }
+    setSearchParams(next, { replace: true });
   };
 
   const handleTransferSelect = async (provider: CloudProvider | 'local') => {
@@ -197,44 +225,56 @@ export const HomePage: React.FC = () => {
       <section className="rounded-2xl bg-white border border-[#E3E5E7] p-3.5 sm:p-4 space-y-3 shadow-xs">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-            {EXAM_CATEGORIES.map((e) => (
-              <button
-                key={e.id}
-                onClick={() => handleSelectExam(e.id)}
-                className={`px-3.5 py-1.5 rounded-lg transition-colors ${
-                  activeExam === e.id
-                    ? 'bg-[#FB7299] text-white shadow-xs'
-                    : 'bg-[#F1F2F3] text-[#61666D] hover:text-[#18191C]'
-                }`}
-              >
-                {e.label}
-              </button>
-            ))}
+            {EXAM_CATEGORIES.map((e) => {
+              const isZoneTab = e.id === '真题区' || e.id === '讲义区';
+              const isActive = activeExam === e.id;
+              return (
+                <button
+                  key={e.id}
+                  onClick={() => handleSelectExam(e.id)}
+                  className={`px-3.5 py-1.5 rounded-lg transition-colors ${
+                    isActive
+                      ? e.id === '讲义区'
+                        ? 'bg-[#00AEEC] text-white shadow-xs'
+                        : 'bg-[#FB7299] text-white shadow-xs'
+                      : isZoneTab
+                      ? 'bg-[#FFF0F5] text-[#FB7299] border border-[#FB7299]/25 hover:bg-[#FB7299]/15'
+                      : 'bg-[#F1F2F3] text-[#61666D] hover:text-[#18191C]'
+                  }`}
+                >
+                  {e.label}
+                </button>
+              );
+            })}
           </div>
 
-          <div className="flex items-center gap-2.5 text-xs">
-            <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-[#61666D]">
-              <input
-                type="checkbox"
-                checked={onlySeries}
-                onChange={(e) => setOnlySeries(e.target.checked)}
-                className="accent-[#FB7299]"
-              />
-              <span>仅看系列合集</span>
-            </label>
-            <select
-              value={sortBy}
-              onChange={(e) => setSortBy(e.target.value)}
-              className="bg-[#F1F2F3] border border-[#E3E5E7] rounded-lg px-2.5 py-1 text-xs text-[#18191C] outline-none cursor-pointer"
-            >
-              <option value="hot">按热度推荐</option>
-              <option value="latest">按最新更新</option>
-              <option value="questions">按真题数量</option>
-            </select>
-          </div>
+          {!isSpecialZone && (
+            <div className="flex items-center gap-2.5 text-xs">
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none text-[#61666D]">
+                <input
+                  type="checkbox"
+                  checked={onlySeries}
+                  onChange={(e) => setOnlySeries(e.target.checked)}
+                  className="accent-[#FB7299]"
+                />
+                <span>仅看系列合集</span>
+              </label>
+              <select
+                value={sortBy}
+                onChange={(e) => setSortBy(e.target.value)}
+                className="bg-[#F1F2F3] border border-[#E3E5E7] rounded-lg px-2.5 py-1 text-xs text-[#18191C] outline-none cursor-pointer"
+              >
+                <option value="hot">按热度推荐</option>
+                <option value="latest">按最新更新</option>
+                <option value="questions">按真题数量</option>
+              </select>
+            </div>
+          )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E3E5E7]/70 text-xs">
+        {!isSpecialZone && (
+          <>
+            <div className="flex flex-wrap items-center gap-2 pt-2 border-t border-[#E3E5E7]/70 text-xs">
           <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
             {subCfg.subjects.map((s) => (
               <button
@@ -298,10 +338,18 @@ export const HomePage: React.FC = () => {
                 {yr.label}
               </button>
             ))}
+            </div>
           </div>
-        </div>
+          </>
+        )}
       </section>
 
+      {activeExam === '真题区' ? (
+        <PapersZonePanel initialKeyword={keyword} />
+      ) : activeExam === '讲义区' ? (
+        <HandoutsZonePanel initialKeyword={keyword} initialCourseId={searchParams.get('courseId') || 'all'} />
+      ) : (
+      <>
       {/* 2. 首屏主推 + 续播卡与考试专区快捷卡 */}
       <section className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-4">
         {/* 主推大卡 */}
@@ -598,6 +646,8 @@ export const HomePage: React.FC = () => {
           </div>
         )}
       </section>
+      </>
+      )}
 
       <HandoutTransferModal
         open={Boolean(transferTarget)}

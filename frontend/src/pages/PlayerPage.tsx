@@ -10,13 +10,16 @@ import {
   Download,
   ExternalLink,
   FileText,
+  FolderSearch,
   Pause,
   Play,
   RefreshCw,
   Trash2,
+  Video,
 } from 'lucide-react';
 import { api, formatTime } from '../services/api';
 import { useApp } from '../context/AppContext';
+import { NearbyHandoutsModal } from '../components/NearbyHandoutsModal';
 import {
   CLOUD_PROVIDER_META,
   type CloudProvider,
@@ -67,6 +70,7 @@ export const PlayerPage: React.FC = () => {
   const [selectedHandoutDrive, setSelectedHandoutDrive] = useState<CloudProvider | 'local'>('quark');
   const [savedDrivesByEp, setSavedDrivesByEp] = useState<Record<string, string[]>>({});
   const [barDriveMenuOpen, setBarDriveMenuOpen] = useState(false);
+  const [nearbyHandoutsOpen, setNearbyHandoutsOpen] = useState(false);
 
   // Right panel: question & unified Shenlun material tab
   const [rightTab, setRightTab] = useState<'current' | 'materials' | 'questions'>('current');
@@ -310,17 +314,21 @@ export const PlayerPage: React.FC = () => {
   );
 
   const openShareRedirectPlay = () => {
-    const targetUrl = streamInfo?.shareDeepUrl || streamInfo?.streamUrl || course?.shareSource?.shareUrl;
-    if (!targetUrl) return;
+    const candidate =
+      streamInfo?.shareDeepUrl ||
+      (streamInfo?.streamUrl?.startsWith('http') ? streamInfo.streamUrl : undefined) ||
+      course?.shareSource?.shareUrl;
+    if (!candidate) return;
     trackVideoPlayOnce('share_open');
-    if (streamInfo?.extractCode && navigator.clipboard) {
-      navigator.clipboard.writeText(streamInfo.extractCode).catch(() => {});
+    const code = streamInfo?.extractCode;
+    if (code && navigator.clipboard) {
+      navigator.clipboard.writeText(code).catch(() => {});
     }
-    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+    window.open(candidate, '_blank', 'noopener,noreferrer');
     showToast(
-      streamInfo?.extractCode
-        ? `已打开${providerMeta.label}原视频页（提取码 ${streamInfo.extractCode} 已复制）`
-        : `已打开${providerMeta.label}原视频页（零服务器视频带宽）`
+      code
+        ? `已打开${providerMeta.label}原视频目录（提取码 ${code} 已复制）`
+        : `已打开${providerMeta.label}原视频目录`
     );
   };
 
@@ -1330,6 +1338,26 @@ export const PlayerPage: React.FC = () => {
                   </div>
                 )}
               </div>
+
+              {/* 转存本集视频 */}
+              <button
+                onClick={openShareRedirectPlay}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#00AEEC]/12 border border-[#00AEEC]/40 text-[#00AEEC] hover:bg-[#00AEEC] hover:text-white font-semibold transition-colors"
+                title="打开本集视频所在的网盘分享目录并复制提取码，一键转存视频"
+              >
+                <Video className="w-3.5 h-3.5" />
+                <span>转存本集视频</span>
+              </button>
+
+              {/* 按视频位置寻找讲义 */}
+              <button
+                onClick={() => setNearbyHandoutsOpen(true)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E3E5E7] hover:border-[#00AEEC] hover:text-[#00AEEC] font-medium transition-colors"
+                title="根据当前视频在网盘中的目录位置，由近到远查找同目录与附近讲义"
+              >
+                <FolderSearch className="w-3.5 h-3.5 text-[#00AEEC]" />
+                <span>按视频位置找讲义</span>
+              </button>
             </div>
 
             <div className="text-[#61666D] flex items-center gap-2">
@@ -2139,6 +2167,13 @@ export const PlayerPage: React.FC = () => {
           </div>
         </aside>
       </div>
+
+      <NearbyHandoutsModal
+        open={nearbyHandoutsOpen}
+        courseId={course.id}
+        episodeId={activeEpisode.id}
+        onClose={() => setNearbyHandoutsOpen(false)}
+      />
     </main>
   );
 };
