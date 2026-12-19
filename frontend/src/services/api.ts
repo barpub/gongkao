@@ -7,6 +7,7 @@ import type {
   CourseQuestion,
   EmbeddedOpenlistStatus,
   Episode,
+  EpisodeQuestionBankRef,
   ExamNote,
   ExamPaperCollection,
   HandoutLibraryResponse,
@@ -196,17 +197,52 @@ export const api = {
       `/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/nearby-handouts${qs}`
     );
   },
+  getEpisodeQuestions(courseId: string, episodeId: string) {
+    return request<{
+      ok: boolean;
+      source: 'cloud' | 'inline' | 'none';
+      questionBankRef?: EpisodeQuestionBankRef;
+      questions: CourseQuestion[];
+      materials: ShenlunMaterialPage[];
+    }>(`/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/questions`);
+  },
   autoCalibrateEpisode(courseId: string, episodeId: string, payload?: { force?: boolean; durationSec?: number }) {
     return request<{
       ok: boolean;
       episode: Episode;
+      questionBankRef?: EpisodeQuestionBankRef;
       parsedCount: number;
       materialCount: number;
       sourceFileName: string;
-      fetchChannel: 'openlist' | 'baidu_pcs' | 'adapter_stream';
+      fetchChannel: 'openlist' | 'baidu_pcs' | 'adapter_stream' | 'cloud_cache';
+      uploadStorage?: 'openlist' | 'baidu_pcs' | 'local';
+      remotePath?: string;
       parseMode: 'xingce_mcq' | 'shenlun_paper' | 'topic_cards';
       alreadyCalibrated?: boolean;
     }>(`/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/auto-calibrate`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
+  batchAutoCalibrateCourse(courseId: string, payload?: { limit?: number; force?: boolean }) {
+    return request<{
+      ok: boolean;
+      courseId: string;
+      processed: number;
+      succeeded: number;
+      skipped: number;
+      failed: number;
+      remaining: number;
+      details: Array<{
+        episodeId: string;
+        title: string;
+        ok: boolean;
+        remotePath?: string;
+        storage?: string;
+        count?: number;
+        error?: string;
+      }>;
+    }>(`/api/admin/courses/${encodeURIComponent(courseId)}/batch-auto-calibrate`, {
       method: 'POST',
       body: JSON.stringify(payload || {}),
     });

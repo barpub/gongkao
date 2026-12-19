@@ -230,7 +230,39 @@ export const PlayerPage: React.FC = () => {
       if (!force && autoCalibrateTriedRef.current.has(key)) return;
       autoCalibrateTriedRef.current.add(key);
       setAutoCalibrating(true);
-      setAutoCalibrateMsg('正在从网盘 / OpenList 读取配套讲义并自动切分题目...');
+
+      // 若该集已自动绑定云端 .kgq.json 题库且非强制重算，直接从 OpenList/网盘秒读题库
+      if (!force && activeEpisode.questionBankRef && activeEpisode.questionBankRef.storage !== 'local') {
+        setAutoCalibrateMsg('正在从 OpenList / 网盘读取已绑定的云端题库 (.kgq.json)...');
+        try {
+          const cloud = await api.getEpisodeQuestions(course.id, activeEpisode.id);
+          if (cloud.questions.length > 0) {
+            setCourse((prev) => {
+              if (!prev || prev.id !== course.id) return prev;
+              return {
+                ...prev,
+                episodes: prev.episodes.map((ep) =>
+                  ep.id === activeEpisode.id
+                    ? {
+                        ...ep,
+                        questions: cloud.questions,
+                        materials: cloud.materials.length ? cloud.materials : ep.materials,
+                        questionBankRef: cloud.questionBankRef || ep.questionBankRef,
+                      }
+                    : ep
+                ),
+              };
+            });
+            setAutoCalibrateMsg(null);
+            setAutoCalibrating(false);
+            return;
+          }
+        } catch {
+          // 云端文件失效则自动回退到重新识别并上传
+        }
+      }
+
+      setAutoCalibrateMsg('正在从 OpenList / 网盘读取讲义 → 自动识别题目 → 上传云端 .kgq.json 并自动绑定...');
       try {
         const res = await api.autoCalibrateEpisode(course.id, activeEpisode.id, {
           force,
@@ -242,13 +274,17 @@ export const PlayerPage: React.FC = () => {
           return {
             ...prev,
             episodes: nextEps,
-            questionCount: nextEps.reduce((s, e) => s + e.questions.length, 0),
           };
         });
         setAutoCalibrateMsg(null);
         if (!res.alreadyCalibrated) {
-          const channelLabel = res.fetchChannel === 'openlist' ? 'OpenList' : '网盘直读';
-          showToast(`已通过${channelLabel}读取《${res.sourceFileName}》，自动切分 ${res.parsedCount} 道题目/考点！`);
+          const storageLabel =
+            res.uploadStorage === 'openlist'
+              ? 'OpenList 网盘'
+              : res.uploadStorage === 'baidu_pcs'
+                ? '百度网盘云端'
+                : '本地';
+          showToast(`已识别 ${res.parsedCount} 道题目/考点，并自动上传至${storageLabel}绑定题库链接！`);
         }
       } catch (err) {
         setAutoCalibrateMsg((err as Error).message || '暂未能自动读取该集讲义');
@@ -2019,6 +2055,22 @@ export const PlayerPage: React.FC = () => {
 
             {rightTab === 'current' && currentQuestion && (
               <div className="flex flex-col">
+                {activeEpisode.questionBankRef && activeEpisode.questionBankRef.storage !== 'local' && (
+                  <div className="px-4 py-1.5 bg-emerald-50/80 border-b border-emerald-100 flex items-center justify-between gap-2 text-[11px] text-emerald-700">
+                    <span className="truncate" title={activeEpisode.questionBankRef.remotePath}>
+                      ☁️ 云端题库已绑定（
+                      {activeEpisode.questionBankRef.storage === 'openlist' ? 'OpenList' : '百度网盘'} · 零本地存储）：
+                      <code className="font-mono">{activeEpisode.questionBankRef.remotePath.split('/').pop()}</code>
+                    </span>
+                    <button
+                      disabled={autoCalibrating}
+                      onClick={() => void runAutoCalibrate(true)}
+                      className="shrink-0 text-emerald-700 hover:text-[#FB7299] font-semibold underline disabled:opacity-50"
+                    >
+                      {autoCalibrating ? '同步中...' : '重识别上传'}
+                    </button>
+                  </div>
+                )}
                 <div className="px-4 py-2.5 border-b border-[#E3E5E7]/70 flex flex-wrap items-center justify-between gap-2 text-xs">
                   <div className="flex items-center gap-1.5 min-w-0">
                     <span className="px-2 py-0.5 rounded bg-[#00AEEC]/15 text-[#00AEEC] font-semibold shrink-0">

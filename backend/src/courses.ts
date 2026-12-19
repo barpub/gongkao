@@ -10,6 +10,7 @@ import type { EmbeddedOpenlist } from './embedded-openlist.js';
 import { autoCalibrateEpisodeFromHandout, type AutoCalibrateResult } from './handout-calibrator.js';
 import { locateNearbyHandouts, queryHandoutLibrary, queryPaperFiles } from './library.js';
 import { ApiError, byCourse, bySource, findEpisode, publicCourse, publicPaper, purgeCourses, purgePapersByShareUrl, type Database } from './model.js';
+import { loadQuestionBankFromCloud } from './question-bank-cloud.js';
 import { SmartShareImporter } from './smart-import.js';
 import type { SseHub } from './sse.js';
 import type { JsonStore } from './store.js';
@@ -220,66 +221,107 @@ export function courseRoutes(
     res.json(locateNearbyHandouts(store.data, req.params.courseId, req.params.episodeId, q));
   });
 
-  // 从 OpenList / 网盘直接读取配套 PDF/DOCX 讲义，自动切分题目与时间轴并持久化
+  // 按需从 OpenList / 网盘云端读取已自动绑定的 .kgq.json 题库（零本地存储）
+  router.get('/courses/:courseId/episodes/:episodeId/questions', async (req, res) => {
+    const { episode } = findEpisode(store.data, req.params.courseId, req.params.episodeId);
+    if (episode.questionBankRef && episode.questionBankRef.storage !== 'local') {
+      const cloudDoc = await loadQuestionBankFromCloud(episode.questionBankRef, cloudConfig);
+      res.json({
+        ok: true,
+        source: 'cloud',
+        questionBankRef: episode.questionBankRef,
+        questions: cloudDoc.questions,
+        materials: cloudDoc.materials ?? [],
+      });
+      return;
+    }
+    res.json({
+      ok: true,
+      source: episode.questions.length > 0 ? 'inline' : 'none',
+      questionBankRef: episode.questionBankRef,
+      questions: episode.questions,
+      materials: episode.materials ?? [],
+    });
+  });
+
+  // 从 OpenList / 网盘直接读取配套 PDF/DOCX 讲义 -> 自动切分题目 -> 转为 kaogong-questions/v1 (.kgq.json) 上传回网盘 -> 自动绑定题库链接（不占本地存储）
   const inFlightCalibrations = new Map<string, Promise<AutoCalibrateResult>>();
-  router.post('/courses/:courseId/episodes/:episodeId/auto-calibrate', async (req, res) => {
+  const runEpisodeAutoCalibrate = async (
+    courseId: string,
+    episodeId: string,
+    options?: { force?: boolean; durationSec?: number },
+  ): Promise<AutoCalibrateResult> => {
     if (!adapters) throw new ApiError(500, '网盘适配器未初始化');
-    const courseId = req.params.courseId;
-    const episodeId = req.params.episodeId;
-    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { force?: boolean; durationSec?: number };
-    const force = Boolean(body.force);
-    const durationSec = typeof body.durationSec === 'number' && Number.isFinite(body.durationSec) ? body.durationSec : undefined;
+    const force = Boolean(options?.force);
+    const durationSec =
+      typeof options?.durationSec === 'number' && Number.isFinite(options.durationSec)
+        ? options.durationSec
+        : undefined;
 
     const key = `${courseId}:${episodeId}`;
     let task = !force ? inFlightCalibrations.get(key) : undefined;
     if (!task) {
       task = (async () => {
-        // Clone only the single target course entry (~50KB) so downloading/parsing a PDF never blocks writes or clones the full 80MB store.
-        const entry = findEpisode(store.data, courseId, episodeId);
-        const miniDb: Database = {
-          schema: store.data.schema,
-          catalog: [structuredClone(entry)],
-          accounts: [],
-          analytics: store.data.analytics,
-          cloudConfig: store.data.cloudConfig,
-          papers: [],
-        };
-        const result = await autoCalibrateEpisodeFromHandout(miniDb, courseId, episodeId, adapters, cloudConfig, {
-          force,
-          durationSec,
-        });
-        if (!result.alreadyCalibrated) {
-          await store.update(db => {
-            const target = findEpisode(db, courseId, episodeId);
-            target.episode.questions = result.episode.questions;
-            if (result.episode.materials?.length) {
-              target.episode.materials = result.episode.materials;
-            }
-            target.episode.parseStatus = 'done';
-            target.episode.parseProgress = 100;
-            target.episode.handoutFileName = result.episode.handoutFileName;
-            if (durationSec && durationSec > 30) {
-              target.episode.durationSec = Math.floor(durationSec);
-            }
-            target.course.updatedAt = new Date().toISOString();
+        try {
+          const entry = findEpisode(store.data, courseId, episodeId);
+          const miniDb: Database = {
+            schema: store.data.schema,
+            catalog: [structuredClone(entry)],
+            accounts: [],
+            analytics: store.data.analytics,
+            cloudConfig: store.data.cloudConfig,
+            papers: [],
+          };
+          const result = await autoCalibrateEpisodeFromHandout(miniDb, courseId, episodeId, adapters, cloudConfig, {
+            force,
+            durationSec,
           });
+          if (!result.alreadyCalibrated) {
+            await store.update(db => {
+              const target = findEpisode(db, courseId, episodeId);
+              target.episode.questionBankRef = result.questionBankRef;
+              target.episode.parseStatus = 'done';
+              target.episode.parseProgress = 100;
+              target.episode.handoutFileName = result.episode.handoutFileName;
+              if (durationSec && durationSec > 30) {
+                target.episode.durationSec = Math.floor(durationSec);
+              }
+              if (result.questionBankRef.storage !== 'local') {
+                // 题目已上传至 OpenList / 网盘云端保存，不在本地 store.json 重复占用空间！
+                target.episode.questions = [];
+                delete target.episode.materials;
+              } else {
+                target.episode.questions = result.episode.questions;
+                if (result.episode.materials?.length) {
+                  target.episode.materials = result.episode.materials;
+                }
+              }
+              target.course.updatedAt = new Date().toISOString();
+            });
+          }
+          return result;
+        } finally {
+          if (inFlightCalibrations.get(key) === task) inFlightCalibrations.delete(key);
         }
-        return result;
       })();
       inFlightCalibrations.set(key, task);
-      task.finally(() => {
-        if (inFlightCalibrations.get(key) === task) inFlightCalibrations.delete(key);
-      });
     }
+    return task;
+  };
 
-    const result = await task;
+  router.post('/courses/:courseId/episodes/:episodeId/auto-calibrate', async (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { force?: boolean; durationSec?: number };
+    const result = await runEpisodeAutoCalibrate(req.params.courseId, req.params.episodeId, body);
     res.json({
       ok: true,
       episode: result.episode,
+      questionBankRef: result.questionBankRef,
       parsedCount: result.parsedCount,
       materialCount: result.materialCount,
       sourceFileName: result.sourceFileName,
       fetchChannel: result.fetchChannel,
+      uploadStorage: result.uploadStorage,
+      remotePath: result.remotePath,
       parseMode: result.parseMode,
       alreadyCalibrated: Boolean(result.alreadyCalibrated),
     });
@@ -875,6 +917,55 @@ export function courseRoutes(
       course: publicCourse(updated),
     });
     res.json({ course: publicCourse(updated), summary });
+  });
+  router.post('/admin/courses/:courseId/batch-auto-calibrate', async (req, res) => {
+    const entry = byCourse(store.data, req.params.courseId);
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { limit?: number; force?: boolean };
+    const limit = Math.min(Math.max(Number(body.limit) || 8, 1), 30);
+    const force = Boolean(body.force);
+    const candidates = entry.course.episodes
+      .filter(ep => force || (!ep.questionBankRef && ep.questions.length === 0))
+      .slice(0, limit);
+
+    let succeeded = 0;
+    let skipped = 0;
+    let failed = 0;
+    const details: Array<{ episodeId: string; title: string; ok: boolean; remotePath?: string; storage?: string; count?: number; error?: string }> = [];
+
+    for (const ep of candidates) {
+      try {
+        const r = await runEpisodeAutoCalibrate(entry.course.id, ep.id, { force });
+        if (r.alreadyCalibrated) skipped += 1;
+        else succeeded += 1;
+        details.push({
+          episodeId: ep.id,
+          title: ep.title,
+          ok: true,
+          remotePath: r.remotePath,
+          storage: r.uploadStorage,
+          count: r.parsedCount,
+        });
+      } catch (err) {
+        failed += 1;
+        details.push({
+          episodeId: ep.id,
+          title: ep.title,
+          ok: false,
+          error: (err as Error).message,
+        });
+      }
+    }
+
+    res.json({
+      ok: true,
+      courseId: entry.course.id,
+      processed: candidates.length,
+      succeeded,
+      skipped,
+      failed,
+      remaining: entry.course.episodes.filter(ep => !ep.questionBankRef && ep.questions.length === 0).length,
+      details,
+    });
   });
   router.delete('/admin/sources/:id', async (req, res) => {
     const removed = await store.update(db => {

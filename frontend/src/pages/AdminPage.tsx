@@ -136,6 +136,7 @@ export const AdminPage: React.FC = () => {
   const [courses, setCourses] = useState<Course[]>([]);
   const [tasks, setTasks] = useState<ParseTask[]>([]);
   const [syncingId, setSyncingId] = useState<string | null>(null);
+  const [batchCalCourseId, setBatchCalCourseId] = useState<string | null>(null);
   const [refreshing, setRefreshing] = useState(false);
 
   // Source filter & pagination
@@ -1668,6 +1669,29 @@ export const AdminPage: React.FC = () => {
                         className="px-2.5 py-1 rounded-md border border-[#E3E5E7] hover:border-[#00AEEC] text-[#00AEEC] font-medium"
                       >
                         预览
+                      </button>
+
+                      <button
+                        onClick={async () => {
+                          setBatchCalCourseId(c.id);
+                          try {
+                            const r = await api.batchAutoCalibrateCourse(c.id, { limit: 10 });
+                            showToast(
+                              `已自动识别并上传 ${r.succeeded} 集云端题库 (.kgq.json)（跳过 ${r.skipped}，失败 ${r.failed}，剩余 ${r.remaining} 集）`
+                            );
+                            await loadAll();
+                          } catch (e) {
+                            showToast((e as Error).message);
+                          } finally {
+                            setBatchCalCourseId(null);
+                          }
+                        }}
+                        disabled={batchCalCourseId === c.id}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white font-semibold transition-colors disabled:opacity-50"
+                        title="自动读取讲义 → 识别题目 → 通过 OpenList/网盘上传 .kgq.json → 自动绑定题库链接"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${batchCalCourseId === c.id ? 'animate-spin' : ''}`} />
+                        {batchCalCourseId === c.id ? '识别上传中...' : '识别上传云题库'}
                       </button>
 
                       <button

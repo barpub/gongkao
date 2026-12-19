@@ -6,16 +6,25 @@ import { exchangeNetdiskCookie, parseCookieString } from './baidu-qr.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
 import { locateNearbyHandouts } from './library.js';
 import { ApiError, findEpisode, type CatalogEntry, type Database, type RemoteFile } from './model.js';
-import type { CourseQuestion, Episode, QuestionOption, ShenlunMaterialPage } from './types.js';
+import {
+  clearCloudQuestionCache,
+  loadQuestionBankFromCloud,
+  uploadQuestionBankToCloud,
+  type CloudQuestionBankFile,
+} from './question-bank-cloud.js';
+import type { CourseQuestion, Episode, EpisodeQuestionBankRef, QuestionOption, ShenlunMaterialPage } from './types.js';
 
 const MAX_HANDOUT_BYTES = 25 * 1024 * 1024; // 25 MB safety cap in memory (zero disk storage)
 
 export interface AutoCalibrateResult {
   episode: Episode;
+  questionBankRef: EpisodeQuestionBankRef;
   parsedCount: number;
   materialCount: number;
   sourceFileName: string;
-  fetchChannel: 'openlist' | 'baidu_pcs' | 'adapter_stream';
+  fetchChannel: 'openlist' | 'baidu_pcs' | 'adapter_stream' | 'cloud_cache';
+  uploadStorage: 'openlist' | 'baidu_pcs' | 'local';
+  remotePath: string;
   parseMode: 'xingce_mcq' | 'shenlun_paper' | 'topic_cards';
   alreadyCalibrated?: boolean;
 }
@@ -125,28 +134,51 @@ async function fetchHandoutBytes(
           if (buffer.length > 100) return { buffer, channel: 'openlist' };
         }
       }
-    } catch (err) {
-      errors.push(`OpenList: ${(err as Error).message}`);
-    }
+      } catch (err) {
+        const msg = (err as Error).message || '未挂载';
+        errors.push(`OpenList(${msg.length > 80 ? '未挂载该目录' : msg})`);
+      }
   }
 
   // Channel 2: Baidu PCS direct download using auto-exchanged netdisk cookie (no OpenList mount required!)
-  if (source.provider === 'baidu' && file.fullPath && cloudConfig?.baiduCookie) {
+  if (source.provider === 'baidu' && cloudConfig?.baiduCookie) {
     try {
       const cookie = await getBaiduNetdiskCookie(cloudConfig.baiduCookie);
-      const dlUrl = `https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=${encodeURIComponent(file.fullPath)}`;
-      const res = await fetch(dlUrl, {
-        headers: {
-          'user-agent': 'netdisk;P2SP;3.0.10.22',
-          Cookie: cookie,
-        },
-        signal: AbortSignal.timeout(25_000),
-      });
-      if (res.ok) {
-        const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
-        if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
-      } else {
-        errors.push(`Baidu PCS HTTP ${res.status}`);
+      if (file.fullPath) {
+        const dlUrl = `https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=${encodeURIComponent(file.fullPath)}`;
+        const res = await fetch(dlUrl, {
+          headers: {
+            'user-agent': 'netdisk;P2SP;3.0.10.22',
+            Cookie: cookie,
+          },
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (res.ok) {
+          const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
+          if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
+        } else {
+          errors.push(`Baidu PCS HTTP ${res.status}`);
+        }
+      }
+      // Fallback 2b: Baidu xpan multimedia filemetas by fs_id
+      if (/^\d+$/.test(file.id)) {
+        const metaUrl = `https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=${encodeURIComponent(`[${file.id}]`)}&dlink=1&app_id=250528`;
+        const metaRes = await fetch(metaUrl, {
+          headers: { 'user-agent': browserAgent, Cookie: cookie },
+          signal: AbortSignal.timeout(12_000),
+        });
+        const metaJson = (await metaRes.json().catch(() => ({}))) as { list?: Array<{ dlink?: string }> };
+        const dlink = metaJson.list?.[0]?.dlink;
+        if (dlink) {
+          const res = await fetch(dlink, {
+            headers: { 'user-agent': 'netdisk;P2SP;3.0.10.22', Cookie: cookie },
+            signal: AbortSignal.timeout(25_000),
+          });
+          if (res.ok) {
+            const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
+            if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
+          }
+        }
       }
     } catch (err) {
       errors.push(`Baidu PCS: ${(err as Error).message}`);
@@ -494,15 +526,69 @@ export async function autoCalibrateEpisodeFromHandout(
     episode.durationSec = Math.floor(options.durationSec);
   }
 
-  if (!options?.force && episode.parseStatus === 'done' && episode.questions.length > 0) {
+  if (!options?.force && episode.questionBankRef && episode.questionBankRef.storage !== 'local') {
+    try {
+      const cloudDoc = await loadQuestionBankFromCloud(episode.questionBankRef, cloudConfig);
+      const hydrated: Episode = {
+        ...episode,
+        questions: cloudDoc.questions,
+        ...(cloudDoc.materials?.length ? { materials: cloudDoc.materials } : {}),
+        parseStatus: 'done',
+        parseProgress: 100,
+      };
+      return {
+        episode: hydrated,
+        questionBankRef: episode.questionBankRef,
+        parsedCount: cloudDoc.questions.length,
+        materialCount: cloudDoc.materials?.length ?? 0,
+        sourceFileName: episode.questionBankRef.sourceHandoutName,
+        fetchChannel: 'cloud_cache',
+        uploadStorage: episode.questionBankRef.storage,
+        remotePath: episode.questionBankRef.remotePath,
+        parseMode: episode.questionBankRef.parseMode,
+        alreadyCalibrated: true,
+      };
+    } catch {
+      // Cloud file missing/stale -> fall through to re-extract & re-upload automatically!
+      clearCloudQuestionCache(episode.questionBankRef.remotePath);
+    }
+  }
+
+  if (!options?.force && episode.parseStatus === 'done' && episode.questions.length > 0 && !episode.questionBankRef) {
+    // Existing inline questions -> upgrade by uploading to cloud drive and auto-binding questionBankRef!
+    const parseMode: AutoCalibrateResult['parseMode'] = episode.materials?.length
+      ? 'shenlun_paper'
+      : episode.questions[0]?.options?.length
+        ? 'xingce_mcq'
+        : 'topic_cards';
+    const now = new Date().toISOString();
+    const cloudPayload: CloudQuestionBankFile = {
+      schema: 'kaogong-questions/v1',
+      courseId: course.id,
+      episodeId: episode.id,
+      episodeTitle: episode.title,
+      remoteFileId: episode.remoteFileId,
+      remoteFileName: episode.remoteFileName,
+      durationSec: episode.durationSec || 2400,
+      sourceHandoutName: episode.handoutFileName,
+      parseMode,
+      generatedAt: now,
+      questions: episode.questions,
+      ...(episode.materials?.length ? { materials: episode.materials } : {}),
+    };
+    const questionBankRef = await uploadQuestionBankToCloud(cloudPayload, adapters, cloudConfig);
+    episode.questionBankRef = questionBankRef;
     return {
       episode,
+      questionBankRef,
       parsedCount: episode.questions.length,
       materialCount: episode.materials?.length ?? 0,
       sourceFileName: episode.handoutFileName,
-      fetchChannel: 'baidu_pcs',
-      parseMode: episode.materials?.length ? 'shenlun_paper' : episode.questions[0]?.options?.length ? 'xingce_mcq' : 'topic_cards',
-      alreadyCalibrated: true,
+      fetchChannel: 'cloud_cache',
+      uploadStorage: questionBankRef.storage,
+      remotePath: questionBankRef.remotePath,
+      parseMode,
+      alreadyCalibrated: false,
     };
   }
 
@@ -542,21 +628,46 @@ export async function autoCalibrateEpisodeFromHandout(
     throw new ApiError(422, `已读取讲义《${handoutFile.name}》，但未能识别到可切分的题目或专题段落`);
   }
 
+  const now = new Date().toISOString();
+  const cloudPayload: CloudQuestionBankFile = {
+    schema: 'kaogong-questions/v1',
+    courseId: course.id,
+    episodeId: episode.id,
+    episodeTitle: episode.title,
+    remoteFileId: episode.remoteFileId,
+    remoteFileName: episode.remoteFileName,
+    durationSec,
+    sourceHandoutName: handoutFile.name,
+    parseMode,
+    generatedAt: now,
+    questions,
+    ...(materials?.length ? { materials } : {}),
+  };
+
+  if (episode.questionBankRef?.remotePath) {
+    clearCloudQuestionCache(episode.questionBankRef.remotePath);
+  }
+  const questionBankRef = await uploadQuestionBankToCloud(cloudPayload, adapters, cloudConfig);
+
   episode.questions = questions;
   if (materials?.length) {
     episode.materials = materials;
   }
+  episode.questionBankRef = questionBankRef;
   episode.parseStatus = 'done';
   episode.parseProgress = 100;
   episode.handoutFileName = handoutFile.name;
-  course.updatedAt = new Date().toISOString();
+  course.updatedAt = now;
 
   return {
     episode,
+    questionBankRef,
     parsedCount: questions.length,
     materialCount: materials?.length ?? 0,
     sourceFileName: handoutFile.name,
     fetchChannel: channel,
+    uploadStorage: questionBankRef.storage,
+    remotePath: questionBankRef.remotePath,
     parseMode,
   };
 }

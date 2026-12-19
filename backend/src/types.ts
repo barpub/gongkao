@@ -75,6 +75,18 @@ export interface ShenlunMaterialPage {
   paragraphs: string[];
 }
 
+export interface EpisodeQuestionBankRef {
+  schema: 'kaogong-questions/v1';
+  storage: 'openlist' | 'baidu_pcs' | 'local';
+  remotePath: string;
+  openlistUrl?: string;
+  sourceHandoutName: string;
+  parseMode: 'xingce_mcq' | 'shenlun_paper' | 'topic_cards';
+  questionCount: number;
+  materialCount: number;
+  updatedAt: string;
+}
+
 export interface Episode {
   id: string;
   code: string;
@@ -90,6 +102,7 @@ export interface Episode {
   handoutMeta: string;
   handoutLinks: HandoutLink[];
   handoutFiles?: EpisodeHandoutFile[];
+  questionBankRef?: EpisodeQuestionBankRef;
   questions: CourseQuestion[];
   materials?: ShenlunMaterialPage[];
 }
