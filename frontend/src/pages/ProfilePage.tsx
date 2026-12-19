@@ -277,7 +277,7 @@ export const ProfilePage: React.FC = () => {
                   onClick={openLoginModal}
                   className="px-4 py-1.5 rounded-lg bg-[#FB7299] text-white font-semibold hover:opacity-90"
                 >
-                  立即登录
+                  登录 / 注册
                 </button>
               )}
             </div>
@@ -621,7 +621,7 @@ export const ProfilePage: React.FC = () => {
 
                 <div className="space-y-2.5 divide-y divide-[#E3E5E7]/70">
                   <div className="flex items-center justify-between pt-1">
-                    <span className="text-[#61666D]">登录手机号</span>
+                    <span className="text-[#61666D]">登录账号</span>
                     <span className="font-mono text-[#18191C]">{user?.phone || '未登录'}</span>
                   </div>
                   <div className="flex items-center justify-between pt-2.5">

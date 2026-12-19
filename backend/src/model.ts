@@ -66,6 +66,7 @@ export interface StudyData {
 
 export interface Account extends StudyData {
   user: UserProfile;
+  passwordHash?: string;
   sessions: { hash: string; expiresAt: number }[];
 }
 

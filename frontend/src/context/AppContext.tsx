@@ -22,6 +22,14 @@ interface AppContextValue {
   refreshWrongCount: () => Promise<void>;
   refreshUser: () => Promise<void>;
   loginWithCode: (phone: string, code: string) => Promise<void>;
+  loginWithPassword: (payload: { username: string; password: string; captchaId: string; captchaCode: string }) => Promise<void>;
+  registerWithPassword: (payload: {
+    username: string;
+    password: string;
+    nickname?: string;
+    captchaId: string;
+    captchaCode: string;
+  }) => Promise<void>;
   logout: () => Promise<void>;
   updateUserProfile: (payload: Partial<Pick<UserProfile, 'nickname' | 'examGoal' | 'autoSync'>>) => Promise<void>;
   showToast: (msg: string) => void;
@@ -139,6 +147,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     [refreshWrongCount, showToast]
   );
 
+  const loginWithPassword = useCallback(
+    async (payload: { username: string; password: string; captchaId: string; captchaCode: string }) => {
+      const { token, user: loggedUser, isAdmin: adminFlag } = await api.passwordLogin(payload);
+      setAuthToken(token);
+      setUser(loggedUser);
+      setIsAdmin(Boolean(adminFlag));
+      setLoginModalOpen(false);
+      await refreshWrongCount();
+      showToast(adminFlag ? '管理员登录成功' : '登录成功，已同步你的观看记录与考公笔记');
+    },
+    [refreshWrongCount, showToast]
+  );
+
+  const registerWithPassword = useCallback(
+    async (payload: {
+      username: string;
+      password: string;
+      nickname?: string;
+      captchaId: string;
+      captchaCode: string;
+    }) => {
+      const { token, user: loggedUser, isAdmin: adminFlag } = await api.registerAccount(payload);
+      setAuthToken(token);
+      setUser(loggedUser);
+      setIsAdmin(Boolean(adminFlag));
+      setLoginModalOpen(false);
+      await refreshWrongCount();
+      showToast('注册成功并已自动登录！');
+    },
+    [refreshWrongCount, showToast]
+  );
+
   const logout = useCallback(async () => {
     try {
       if (getAuthToken()) await api.logout();
@@ -174,6 +214,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         refreshWrongCount,
         refreshUser,
         loginWithCode,
+        loginWithPassword,
+        registerWithPassword,
         logout,
         updateUserProfile,
         showToast,

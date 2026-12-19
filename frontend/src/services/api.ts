@@ -75,6 +75,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   // Auth & User
+  getCaptcha() {
+    return request<{ captchaId: string; svgDataUrl: string; expiresInSec: number }>('/api/auth/captcha');
+  },
+  registerAccount(payload: {
+    username: string;
+    password: string;
+    nickname?: string;
+    captchaId: string;
+    captchaCode: string;
+  }) {
+    return request<{ token: string; user: UserProfile; isAdmin?: boolean }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  passwordLogin(payload: { username: string; password: string; captchaId: string; captchaCode: string }) {
+    return request<{ token: string; user: UserProfile; isAdmin?: boolean }>('/api/auth/password-login', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
   sendLoginCode(phone: string) {
     return request<{ ok: boolean; demoCode?: string }>('/api/auth/send-code', {
       method: 'POST',
