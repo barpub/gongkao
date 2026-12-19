@@ -7,6 +7,7 @@ import { pollBaiduQrLogin, startBaiduQrLogin } from './baidu-qr.js';
 import { handoutMeta } from './catalog.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
 import type { EmbeddedOpenlist } from './embedded-openlist.js';
+import { autoCalibrateEpisodeFromHandout, type AutoCalibrateResult } from './handout-calibrator.js';
 import { locateNearbyHandouts, queryHandoutLibrary, queryPaperFiles } from './library.js';
 import { ApiError, byCourse, bySource, findEpisode, publicCourse, publicPaper, purgeCourses, purgePapersByShareUrl, type Database } from './model.js';
 import { SmartShareImporter } from './smart-import.js';
@@ -217,6 +218,71 @@ export function courseRoutes(
   router.get('/courses/:courseId/episodes/:episodeId/nearby-handouts', (req, res) => {
     const q = queryText(req.query.q);
     res.json(locateNearbyHandouts(store.data, req.params.courseId, req.params.episodeId, q));
+  });
+
+  // 从 OpenList / 网盘直接读取配套 PDF/DOCX 讲义，自动切分题目与时间轴并持久化
+  const inFlightCalibrations = new Map<string, Promise<AutoCalibrateResult>>();
+  router.post('/courses/:courseId/episodes/:episodeId/auto-calibrate', async (req, res) => {
+    if (!adapters) throw new ApiError(500, '网盘适配器未初始化');
+    const courseId = req.params.courseId;
+    const episodeId = req.params.episodeId;
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { force?: boolean; durationSec?: number };
+    const force = Boolean(body.force);
+    const durationSec = typeof body.durationSec === 'number' && Number.isFinite(body.durationSec) ? body.durationSec : undefined;
+
+    const key = `${courseId}:${episodeId}`;
+    let task = !force ? inFlightCalibrations.get(key) : undefined;
+    if (!task) {
+      task = (async () => {
+        // Clone only the single target course entry (~50KB) so downloading/parsing a PDF never blocks writes or clones the full 80MB store.
+        const entry = findEpisode(store.data, courseId, episodeId);
+        const miniDb: Database = {
+          schema: store.data.schema,
+          catalog: [structuredClone(entry)],
+          accounts: [],
+          analytics: store.data.analytics,
+          cloudConfig: store.data.cloudConfig,
+          papers: [],
+        };
+        const result = await autoCalibrateEpisodeFromHandout(miniDb, courseId, episodeId, adapters, cloudConfig, {
+          force,
+          durationSec,
+        });
+        if (!result.alreadyCalibrated) {
+          await store.update(db => {
+            const target = findEpisode(db, courseId, episodeId);
+            target.episode.questions = result.episode.questions;
+            if (result.episode.materials?.length) {
+              target.episode.materials = result.episode.materials;
+            }
+            target.episode.parseStatus = 'done';
+            target.episode.parseProgress = 100;
+            target.episode.handoutFileName = result.episode.handoutFileName;
+            if (durationSec && durationSec > 30) {
+              target.episode.durationSec = Math.floor(durationSec);
+            }
+            target.course.updatedAt = new Date().toISOString();
+          });
+        }
+        return result;
+      })();
+      inFlightCalibrations.set(key, task);
+      task.finally(() => {
+        if (inFlightCalibrations.get(key) === task) inFlightCalibrations.delete(key);
+      });
+    }
+
+    const result = await task;
+    res.json({
+      ok: true,
+      episode: result.episode,
+      parsedCount: result.parsedCount,
+      materialCount: result.materialCount,
+      sourceFileName: result.sourceFileName,
+      fetchChannel: result.fetchChannel,
+      parseMode: result.parseMode,
+      alreadyCalibrated: Boolean(result.alreadyCalibrated),
+    });
   });
 
   router.get('/papers/:paperId', (req, res) => {

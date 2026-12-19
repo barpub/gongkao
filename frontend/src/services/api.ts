@@ -196,6 +196,21 @@ export const api = {
       `/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/nearby-handouts${qs}`
     );
   },
+  autoCalibrateEpisode(courseId: string, episodeId: string, payload?: { force?: boolean; durationSec?: number }) {
+    return request<{
+      ok: boolean;
+      episode: Episode;
+      parsedCount: number;
+      materialCount: number;
+      sourceFileName: string;
+      fetchChannel: 'openlist' | 'baidu_pcs' | 'adapter_stream';
+      parseMode: 'xingce_mcq' | 'shenlun_paper' | 'topic_cards';
+      alreadyCalibrated?: boolean;
+    }>(`/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/auto-calibrate`, {
+      method: 'POST',
+      body: JSON.stringify(payload || {}),
+    });
+  },
   getEpisodeStreamInfo(courseId: string, episodeId: string) {
     return request<StreamInfo>(
       `/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/stream-info`

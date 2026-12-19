@@ -608,7 +608,8 @@ export class StreamProxy {
         throw new ApiError(502, '网盘分片拉取失败');
       }
       res.status(upstream.statusCode);
-      const ct = upstream.headers['content-type'] || 'video/mp2t';
+      const rawCt = upstream.headers['content-type'] || '';
+      const ct = !rawCt || rawCt.includes('octet-stream') ? 'video/mp2t' : rawCt;
       res.set({
         'Content-Type': ct,
         'Cache-Control': 'private, max-age=60',

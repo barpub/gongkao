@@ -16,7 +16,9 @@
   "dependencies": {
     "express": "^5.1.0",
     "ipaddr.js": "^2.2.0",
+    "jszip": "^3.10.2",
     "pdfkit": "^0.21.0",
+    "unpdf": "^3.1.0",
     "zod": "^4.1.12"
   },
   "devDependencies": {

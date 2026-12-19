@@ -1,0 +1,562 @@
+import JSZip from 'jszip';
+import { extractText } from 'unpdf';
+import type { Adapters } from './adapters/index.js';
+import { browserAgent } from './adapters/metadata.js';
+import { exchangeNetdiskCookie, parseCookieString } from './baidu-qr.js';
+import type { RuntimeCloudConfig } from './cloud-config.js';
+import { locateNearbyHandouts } from './library.js';
+import { ApiError, findEpisode, type CatalogEntry, type Database, type RemoteFile } from './model.js';
+import type { CourseQuestion, Episode, QuestionOption, ShenlunMaterialPage } from './types.js';
+
+const MAX_HANDOUT_BYTES = 25 * 1024 * 1024; // 25 MB safety cap in memory (zero disk storage)
+
+export interface AutoCalibrateResult {
+  episode: Episode;
+  parsedCount: number;
+  materialCount: number;
+  sourceFileName: string;
+  fetchChannel: 'openlist' | 'baidu_pcs' | 'adapter_stream';
+  parseMode: 'xingce_mcq' | 'shenlun_paper' | 'topic_cards';
+  alreadyCalibrated?: boolean;
+}
+
+const netdiskCookieCache = new Map<string, { cookie: string; expiresAt: number }>();
+
+async function getBaiduNetdiskCookie(rawCookie: string): Promise<string> {
+  if (!rawCookie) return '';
+  const jar = parseCookieString(rawCookie);
+  const bduss = jar.get('BDUSS') || jar.get('BDUSS_BFESS') || '';
+  if (!bduss || bduss.length < 40) return rawCookie;
+  if (jar.has('PANPSC') && jar.has('STOKEN')) return rawCookie;
+  const cached = netdiskCookieCache.get(bduss);
+  if (cached && cached.expiresAt > Date.now()) return cached.cookie;
+  const exchanged = await exchangeNetdiskCookie(rawCookie);
+  if (exchanged && exchanged.includes('STOKEN=')) {
+    netdiskCookieCache.set(bduss, { cookie: exchanged, expiresAt: Date.now() + 6 * 3600_000 });
+    return exchanged;
+  }
+  return rawCookie;
+}
+
+function isSupportedHandoutName(name: string): boolean {
+  return /\.(pdf|docx)$/i.test(name) && !/勘误|答题卡|激活链接/.test(name);
+}
+
+function pickBestHandoutFile(db: Database, entry: CatalogEntry, episode: Episode): RemoteFile | undefined {
+  const catalog = entry.handoutCatalog ?? [];
+  if (!catalog.length) return undefined;
+
+  // 1. Prefer explicitly matched episode handout files (non-answer / non-errata first).
+  if (episode.handoutFiles?.length) {
+    const matchedIds = episode.handoutFiles.map(h => h.id);
+    const matchedFiles = matchedIds
+      .map(id => catalog.find(f => f.id === id))
+      .filter((f): f is RemoteFile => Boolean(f && isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES)));
+    const primary = matchedFiles.find(f => !/答案|简版解析/.test(f.name)) ?? matchedFiles[0];
+    if (primary) return primary;
+  }
+
+  // 2. Fall back to directory-proximity lookup around this episode's video path.
+  const nearby = locateNearbyHandouts(db, entry.course.id, episode.id);
+  for (const group of nearby.groups) {
+    const candidate = group.items
+      .map(it => catalog.find(f => f.id === it.id))
+      .find((f): f is RemoteFile => Boolean(f && isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES) && !/答案/.test(f.name)));
+    if (candidate) return candidate;
+    const anyCandidate = group.items
+      .map(it => catalog.find(f => f.id === it.id))
+      .find((f): f is RemoteFile => Boolean(f && isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES)));
+    if (anyCandidate) return anyCandidate;
+  }
+
+  // 3. Any PDF/DOCX in the course handout catalog under size cap.
+  return catalog.find(f => isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES));
+}
+
+async function readResponseBuffer(res: Response, maxBytes: number): Promise<Buffer> {
+  const lenHeader = Number(res.headers.get('content-length') || '0');
+  if (lenHeader > maxBytes) {
+    await res.body?.cancel();
+    throw new ApiError(413, `讲义文件过大（${Math.round(lenHeader / (1024 * 1024))}MB），跳过自动解析`);
+  }
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  const reader = res.body?.getReader();
+  if (!reader) return Buffer.alloc(0);
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (value) {
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel();
+        throw new ApiError(413, '讲义文件超过 25MB 上限，跳过自动解析');
+      }
+      chunks.push(value);
+    }
+  }
+  return Buffer.concat(chunks);
+}
+
+async function fetchHandoutBytes(
+  entry: CatalogEntry,
+  file: RemoteFile,
+  adapters: Adapters,
+  cloudConfig?: RuntimeCloudConfig,
+): Promise<{ buffer: Buffer; channel: 'openlist' | 'baidu_pcs' | 'adapter_stream' }> {
+  const { source } = entry;
+  const errors: string[] = [];
+
+  // Channel 1: OpenList direct read (if enabled & mounted for this share)
+  if (adapters.openlist?.enabled) {
+    try {
+      const target = await adapters.openlist.resolve(source, file);
+      if (target?.url) {
+        const res = await fetch(target.url, {
+          headers: {
+            'user-agent': target.userAgent || browserAgent,
+            ...(target.referer ? { referer: target.referer } : {}),
+            ...(target.cookie ? { cookie: target.cookie } : {}),
+          },
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (res.ok) {
+          const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
+          if (buffer.length > 100) return { buffer, channel: 'openlist' };
+        }
+      }
+    } catch (err) {
+      errors.push(`OpenList: ${(err as Error).message}`);
+    }
+  }
+
+  // Channel 2: Baidu PCS direct download using auto-exchanged netdisk cookie (no OpenList mount required!)
+  if (source.provider === 'baidu' && file.fullPath && cloudConfig?.baiduCookie) {
+    try {
+      const cookie = await getBaiduNetdiskCookie(cloudConfig.baiduCookie);
+      const dlUrl = `https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=${encodeURIComponent(file.fullPath)}`;
+      const res = await fetch(dlUrl, {
+        headers: {
+          'user-agent': 'netdisk;P2SP;3.0.10.22',
+          Cookie: cookie,
+        },
+        signal: AbortSignal.timeout(25_000),
+      });
+      if (res.ok) {
+        const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
+        if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
+      } else {
+        errors.push(`Baidu PCS HTTP ${res.status}`);
+      }
+    } catch (err) {
+      errors.push(`Baidu PCS: ${(err as Error).message}`);
+    }
+  }
+
+  // Channel 3: Native provider adapter download URL (Quark / UC / Aliyun / 123Pan when configured)
+  const adapter = adapters[source.provider];
+  if (adapter?.canStream?.(source)) {
+    try {
+      const target = await adapter.resolveStreamUrl(source, file);
+      if (target?.url) {
+        const res = await fetch(target.url, {
+          headers: {
+            'user-agent': target.userAgent || browserAgent,
+            ...(target.referer ? { referer: target.referer } : {}),
+            ...(target.cookie ? { cookie: target.cookie } : {}),
+          },
+          signal: AbortSignal.timeout(25_000),
+        });
+        if (res.ok) {
+          const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
+          if (buffer.length > 100) return { buffer, channel: 'adapter_stream' };
+        }
+      }
+    } catch (err) {
+      errors.push(`${source.provider}: ${(err as Error).message}`);
+    }
+  }
+
+  throw new ApiError(
+    502,
+    `无法从网盘或 OpenList 读取讲义《${file.name}》${errors.length ? `（${errors[0]}）` : '（请先在后台扫码登录网盘或挂载 OpenList）'}`,
+  );
+}
+
+async function extractHandoutText(fileName: string, buffer: Buffer): Promise<{ pages: string[]; fullText: string }> {
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith('.docx')) {
+    const zip = await JSZip.loadAsync(buffer);
+    const docXml = await zip.file('word/document.xml')?.async('string');
+    if (!docXml) throw new ApiError(422, 'DOCX 讲义缺少正文内容');
+    const text = docXml
+      .replace(/<\/w:p>/g, '\n')
+      .replace(/<w:tab\/>/g, ' ')
+      .replace(/<[^>]+>/g, '')
+      .replace(/&amp;/g, '&')
+      .replace(/&lt;/g, '<')
+      .replace(/&gt;/g, '>')
+      .replace(/&quot;/g, '"')
+      .replace(/\r/g, '')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n')
+      .trim();
+    return { pages: [text], fullText: text };
+  }
+
+  // Verify PDF magic header before handing to PDF.js
+  const head = buffer.subarray(0, 1024).toString('latin1');
+  if (!head.includes('%PDF-')) {
+    throw new ApiError(422, '网盘返回的不是有效 PDF 文件（可能已失效或需更新凭证）');
+  }
+  const result = await extractText(new Uint8Array(buffer), { mergePages: false });
+  const pages = (Array.isArray(result.text) ? result.text : [String(result.text || '')])
+    .map(p => p.replace(/\r/g, '').trim())
+    .filter(Boolean);
+  const fullText = pages.join('\n\n').trim();
+  if (fullText.length < 40) {
+    throw new ApiError(422, '该 PDF 为纯图片扫描版，暂无法直接提取文字（可点击「转存讲义」查看原件）');
+  }
+  return { pages, fullText };
+}
+
+function cleanText(s: string): string {
+  return s
+    .replace(/\r/g, '')
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
+
+function detectModule(courseTitle: string, fileName: string, snippet: string): string {
+  const text = `${courseTitle} ${fileName} ${snippet.slice(0, 120)}`;
+  if (/资料分析/.test(text)) return '资料分析';
+  if (/数量关系|数列|工程问题|行程问题/.test(text)) return '数量关系';
+  if (/判断推理|图形推理|逻辑判断|类比推理|定义判断/.test(text)) return '判断推理';
+  if (/言语理解|选词填空|片段阅读|逻辑填空/.test(text)) return '言语理解';
+  if (/申论|给定材料|归纳概括|应用文|大作文/.test(text)) return '申论';
+  if (/综应|综合应用/.test(text)) return '综合应用';
+  if (/职测/.test(text)) return '职测';
+  if (/时政|政治局|全会|政府工作报告|中央一号/.test(text)) return '时政热点';
+  if (/政治理论|习近平|马克思主义/.test(text)) return '政治理论';
+  if (/公基|公共基础/.test(text)) return '公共基础';
+  if (/公安|公专|警务/.test(text)) return '公安专业';
+  return '高频考点';
+}
+
+function assignTimestamps(questions: CourseQuestion[], durationSec: number): CourseQuestion[] {
+  const safeDur = Math.max(durationSec || 2400, questions.length * 60);
+  const span = Math.floor(safeDur / Math.max(1, questions.length));
+  return questions.map((q, idx) => {
+    const startSec = idx * span;
+    const endSec = idx === questions.length - 1 ? safeDur : (idx + 1) * span;
+    return {
+      ...q,
+      id: idx + 1,
+      startSec,
+      endSec,
+      anchors: [
+        { label: '定位本题', timeSec: startSec },
+        { label: '核心讲解', timeSec: Math.min(endSec - 1, startSec + Math.floor(span * 0.45)) },
+      ],
+    };
+  });
+}
+
+/**
+ * Mode A: Parse real A/B/C/D multiple-choice exam questions from handout text.
+ */
+function parseMultipleChoiceQuestions(
+  fullText: string,
+  courseTitle: string,
+  fileName: string,
+  durationSec: number,
+): CourseQuestion[] {
+  const normalized = fullText
+    .replace(/\r/g, '\n')
+    .replace(/([A-D])\s*[.、．]\s*/g, '\n$1. ')
+    .replace(/(?:^|\n)\s*(?:【例\s*(\d+)】|例\s*(\d+)\s*[.、:：]|(\d{1,3})\s*[.、．]\s*(?=[（(【\u4e00-\u9fa5]))/g, '\n<<<Q>>>');
+
+  const blocks = normalized.split('<<<Q>>>').slice(1);
+  const questions: CourseQuestion[] = [];
+
+  for (const rawBlock of blocks) {
+    if (questions.length >= 40) break;
+    const block = cleanText(rawBlock);
+    if (block.length < 18) continue;
+
+    // Require at least A. and B. options to qualify as a genuine multiple-choice question
+    const optA = block.search(/(?:^|\n)A\.\s+/);
+    const optB = block.search(/(?:^|\n)B\.\s+/);
+    if (optA < 6 || optB <= optA) continue;
+
+    const stem = cleanText(block.slice(0, optA)).slice(0, 480);
+    if (stem.length < 6) continue;
+
+    const rest = block.slice(optA);
+    // Split off answer/analysis section if present
+    const ansIdx = rest.search(/(?:【?(?:参考)?答案】?[:：]?|【?解析】?[:：]?)/);
+    const optPart = ansIdx > 0 ? rest.slice(0, ansIdx) : rest;
+    const ansPart = ansIdx > 0 ? rest.slice(ansIdx) : '';
+
+    const options: QuestionOption[] = [];
+    const optRegex = /(?:^|\n)([A-D])\.\s+([\s\S]*?)(?=(?:\n[A-D]\.\s+)|$)/g;
+    let m: RegExpExecArray | null;
+    while ((m = optRegex.exec(optPart)) !== null) {
+      const key = m[1] as QuestionOption['key'];
+      const text = cleanText(m[2]).replace(/\n+/g, ' ').slice(0, 180);
+      if (text && !options.some(o => o.key === key)) {
+        options.push({ key, text });
+      }
+    }
+    if (options.length < 2) continue;
+
+    const correctMatch = ansPart.match(/(?:答案】?[:：\s]*|选\s*)([A-D])/);
+    const analysisClean = cleanText(
+      ansPart.replace(/【?(?:参考)?答案】?[:：\s]*[A-D]\s*/i, '').replace(/^【?解析】?[:：\s]*/, ''),
+    ).slice(0, 500);
+
+    questions.push({
+      id: questions.length + 1,
+      type: 'xingce',
+      startSec: 0,
+      endSec: 0,
+      module: detectModule(courseTitle, fileName, stem),
+      source: fileName.replace(/\.(pdf|docx)$/i, '').slice(0, 36),
+      stem,
+      options,
+      correct: correctMatch?.[1] || 'A',
+      analysis: analysisClean || '请结合左侧视频老师的逐项辨析核对本题思路（可在后台进一步精修答案与时间点）。',
+      anchors: [],
+    });
+  }
+
+  return questions.length >= 2 ? assignTimestamps(questions, durationSec) : [];
+}
+
+/**
+ * Mode B: Parse Shenlun (申论) materials + essay prompts.
+ */
+function parseShenlunHandout(
+  fullText: string,
+  courseTitle: string,
+  fileName: string,
+  durationSec: number,
+): { questions: CourseQuestion[]; materials: ShenlunMaterialPage[] } | null {
+  const hasMaterials = /给定(?:材料|资料)\s*[一二三四五六七八九十\d]/.test(fullText);
+  if (!hasMaterials) return null;
+
+  const materials: ShenlunMaterialPage[] = [];
+  const matRegex = /(给定(?:材料|资料)\s*[一二三四五六七八九十\d]+)([\s\S]*?)(?=(?:给定(?:材料|资料)\s*[一二三四五六七八九十\d]+)|(?:作答要求|申论要求|【题目】)|$)/g;
+  let m: RegExpExecArray | null;
+  while ((m = matRegex.exec(fullText)) !== null && materials.length < 12) {
+    const label = m[1].trim();
+    const body = cleanText(m[2]);
+    if (body.length < 40) continue;
+    const paragraphs = body
+      .split(/\n+/)
+      .map(p => p.trim())
+      .filter(p => p.length > 4)
+      .slice(0, 24);
+    materials.push({
+      id: `m${materials.length + 1}`,
+      title: label,
+      fullTitle: `${label} · ${fileName.replace(/\.(pdf|docx)$/i, '').slice(0, 24)}（约 ${body.length} 字）`,
+      paragraphs,
+    });
+  }
+
+  const reqIdx = fullText.search(/作答要求|申论要求|【作答要求】/);
+  const reqText = reqIdx >= 0 ? fullText.slice(reqIdx) : '';
+  const questions: CourseQuestion[] = [];
+  const qRegex = /(?:^|\n)\s*(?:[一二三四五六]、|（[一二三四五六]）|第[一二三四五六]题|[1-6]\s*[.、])\s*([^\n]{8,}[\s\S]*?)(?=(?:\n\s*(?:[一二三四五六]、|（[一二三四五六]）|第[一二三四五六]题|[1-6]\s*[.、]))|$)/g;
+  let qm: RegExpExecArray | null;
+  while ((qm = qRegex.exec(reqText)) !== null && questions.length < 8) {
+    const stem = cleanText(qm[1]).slice(0, 420);
+    if (stem.length < 10) continue;
+    const limitMatch = stem.match(/(?:不超过|不少于|字数在?)\s*\d+\s*[-~至]?\s*\d*\s*字/);
+    const scoreMatch = stem.match(/(\d+\s*分)/);
+    questions.push({
+      id: questions.length + 1,
+      type: 'shenlun',
+      startSec: 0,
+      endSec: 0,
+      module: detectModule(courseTitle, fileName, stem),
+      source: fileName.replace(/\.(pdf|docx)$/i, '').slice(0, 32),
+      stem,
+      requirement: limitMatch?.[0] || '按题干要求作答',
+      scoreBadge: scoreMatch?.[1] || '申论大题',
+      keyPoints: ['结合上方「给定材料」独立分页逐段提炼核心采分点，并对照视频讲解完善作答框架。'],
+      analysis: '已从网盘讲义自动提取本题与独立材料页，可切换上方「给定材料」分页对照阅读。',
+      anchors: [],
+    });
+  }
+
+  if (materials.length === 0) return null;
+  if (questions.length === 0) {
+    questions.push({
+      id: 1,
+      type: 'shenlun',
+      startSec: 0,
+      endSec: durationSec,
+      module: '申论精讲',
+      source: fileName.replace(/\.(pdf|docx)$/i, '').slice(0, 32),
+      stem: `请结合本课《${fileName.replace(/\.(pdf|docx)$/i, '')}》中的 ${materials.length} 则给定材料，跟随视频梳理核心论点与规范表达。`,
+      requirement: '随堂练习',
+      scoreBadge: `${materials.length} 则材料`,
+      keyPoints: materials.slice(0, 4).map(mp => mp.fullTitle),
+      analysis: '已在右侧「给定材料」标签页完整载入讲义材料，方便边听视频边翻阅。',
+      anchors: [],
+    });
+  }
+
+  return { questions: assignTimestamps(questions, durationSec), materials };
+}
+
+/**
+ * Mode C: Parse structured lecture/current-affairs handouts (e.g. 马克时政梳理 `专题一 / 一、 / 1.`) into synced study cards!
+ */
+function parseTopicCards(
+  pages: string[],
+  fullText: string,
+  courseTitle: string,
+  fileName: string,
+  durationSec: number,
+): CourseQuestion[] {
+  const headingRe = /(?:^|\n)\s*((?:专题[一二三四五六七八九十\d]+|第[一二三四五六七八九十\d]+[章讲节部分]|[一二三四五六七八九十]+、|【[^】]{2,24}】)[^\n]{0,60})/g;
+  const matches = [...fullText.matchAll(headingRe)];
+
+  const sections: Array<{ title: string; body: string }> = [];
+  if (matches.length >= 2) {
+    for (let i = 0; i < matches.length && sections.length < 30; i++) {
+      const start = matches[i].index ?? 0;
+      const end = i + 1 < matches.length ? (matches[i + 1].index ?? fullText.length) : fullText.length;
+      const title = cleanText(matches[i][1]).replace(/\n+/g, ' ').slice(0, 60);
+      const body = cleanText(fullText.slice(start + matches[i][0].length, end));
+      if (body.length < 25) continue;
+      sections.push({ title, body });
+    }
+  }
+
+  // Fallback to page-by-page breakdown if no explicit Chinese headings were matched.
+  if (sections.length < 2) {
+    for (let i = 0; i < pages.length && sections.length < 24; i++) {
+      const body = cleanText(pages[i]);
+      if (body.length < 30) continue;
+      const firstLine = body.split('\n').find(l => l.trim().length >= 4)?.trim() || `讲义第 ${i + 1} 页要点`;
+      sections.push({
+        title: `P${i + 1} · ${firstLine.slice(0, 42)}`,
+        body,
+      });
+    }
+  }
+
+  const mod = detectModule(courseTitle, fileName, fullText);
+  const srcName = fileName.replace(/\.(pdf|docx)$/i, '').slice(0, 32);
+
+  const cards: CourseQuestion[] = sections.map((sec, idx) => {
+    const sentences = sec.body
+      .split(/[。\n]+/)
+      .map(s => s.trim())
+      .filter(s => s.length >= 10 && s.length <= 160);
+    const points = sentences.slice(0, 4);
+    return {
+      id: idx + 1,
+      type: 'shenlun',
+      startSec: 0,
+      endSec: 0,
+      module: mod,
+      source: srcName,
+      stem: `【考点 ${idx + 1}】${sec.title}`,
+      scoreBadge: '讲义自动切分',
+      requirement: `共 ${sec.body.length} 字 · 随堂核心要点`,
+      keyPoints: points.length ? points : [sec.body.slice(0, 140)],
+      analysis: sec.body.slice(0, 650),
+      anchors: [],
+    };
+  });
+
+  return assignTimestamps(cards, durationSec);
+}
+
+export async function autoCalibrateEpisodeFromHandout(
+  db: Database,
+  courseId: string,
+  episodeId: string,
+  adapters: Adapters,
+  cloudConfig?: RuntimeCloudConfig,
+  options?: { force?: boolean; durationSec?: number },
+): Promise<AutoCalibrateResult> {
+  const entry = findEpisode(db, courseId, episodeId);
+  const { course, episode } = entry;
+
+  if (options?.durationSec && Number.isFinite(options.durationSec) && options.durationSec > 30) {
+    episode.durationSec = Math.floor(options.durationSec);
+  }
+
+  if (!options?.force && episode.parseStatus === 'done' && episode.questions.length > 0) {
+    return {
+      episode,
+      parsedCount: episode.questions.length,
+      materialCount: episode.materials?.length ?? 0,
+      sourceFileName: episode.handoutFileName,
+      fetchChannel: 'baidu_pcs',
+      parseMode: episode.materials?.length ? 'shenlun_paper' : episode.questions[0]?.options?.length ? 'xingce_mcq' : 'topic_cards',
+      alreadyCalibrated: true,
+    };
+  }
+
+  const handoutFile = pickBestHandoutFile(db, entry, episode);
+  if (!handoutFile) {
+    throw new ApiError(404, '本课程未找到可读取的 PDF/DOCX 配套讲义，无法自动解析题目');
+  }
+
+  const { buffer, channel } = await fetchHandoutBytes(entry, handoutFile, adapters, cloudConfig);
+  const { pages, fullText } = await extractHandoutText(handoutFile.name, buffer);
+  const durationSec = episode.durationSec || 2400;
+
+  let questions: CourseQuestion[] = [];
+  let materials: ShenlunMaterialPage[] | undefined;
+  let parseMode: AutoCalibrateResult['parseMode'] = 'topic_cards';
+
+  // 1. Try Shenlun parser first if course is shenlun or handout has 给定材料
+  const shenlunParsed = parseShenlunHandout(fullText, course.title, handoutFile.name, durationSec);
+  if (shenlunParsed && (episode.subject === 'shenlun' || shenlunParsed.materials.length >= 2)) {
+    questions = shenlunParsed.questions;
+    materials = shenlunParsed.materials;
+    parseMode = 'shenlun_paper';
+  } else {
+    // 2. Try multiple-choice question parser (A/B/C/D)
+    const mcqs = parseMultipleChoiceQuestions(fullText, course.title, handoutFile.name, durationSec);
+    if (mcqs.length >= 2) {
+      questions = mcqs;
+      parseMode = 'xingce_mcq';
+    } else {
+      // 3. Fall back to structured topic/keypoint cards (great for 时政 / 理论精讲讲义!)
+      questions = parseTopicCards(pages, fullText, course.title, handoutFile.name, durationSec);
+      parseMode = 'topic_cards';
+    }
+  }
+
+  if (questions.length === 0) {
+    throw new ApiError(422, `已读取讲义《${handoutFile.name}》，但未能识别到可切分的题目或专题段落`);
+  }
+
+  episode.questions = questions;
+  if (materials?.length) {
+    episode.materials = materials;
+  }
+  episode.parseStatus = 'done';
+  episode.parseProgress = 100;
+  episode.handoutFileName = handoutFile.name;
+  course.updatedAt = new Date().toISOString();
+
+  return {
+    episode,
+    parsedCount: questions.length,
+    materialCount: materials?.length ?? 0,
+    sourceFileName: handoutFile.name,
+    fetchChannel: channel,
+    parseMode,
+  };
+}

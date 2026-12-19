@@ -71,6 +71,9 @@ export const PlayerPage: React.FC = () => {
   const [savedDrivesByEp, setSavedDrivesByEp] = useState<Record<string, string[]>>({});
   const [barDriveMenuOpen, setBarDriveMenuOpen] = useState(false);
   const [nearbyHandoutsOpen, setNearbyHandoutsOpen] = useState(false);
+  const [autoCalibrating, setAutoCalibrating] = useState(false);
+  const [autoCalibrateMsg, setAutoCalibrateMsg] = useState<string | null>(null);
+  const autoCalibrateTriedRef = useRef<Set<string>>(new Set());
 
   // Right panel: question & unified Shenlun material tab
   const [rightTab, setRightTab] = useState<'current' | 'materials' | 'questions'>('current');
@@ -220,6 +223,55 @@ export const PlayerPage: React.FC = () => {
   const isShenlun = activeEpisode?.subject === 'shenlun';
   const materials = activeEpisode?.materials || [];
 
+  const runAutoCalibrate = useCallback(
+    async (force = false) => {
+      if (!course || !activeEpisode) return;
+      const key = `${course.id}:${activeEpisode.id}`;
+      if (!force && autoCalibrateTriedRef.current.has(key)) return;
+      autoCalibrateTriedRef.current.add(key);
+      setAutoCalibrating(true);
+      setAutoCalibrateMsg('正在从网盘 / OpenList 读取配套讲义并自动切分题目...');
+      try {
+        const res = await api.autoCalibrateEpisode(course.id, activeEpisode.id, {
+          force,
+          durationSec: mediaDuration > 30 ? mediaDuration : undefined,
+        });
+        setCourse((prev) => {
+          if (!prev || prev.id !== course.id) return prev;
+          const nextEps = prev.episodes.map((ep) => (ep.id === res.episode.id ? res.episode : ep));
+          return {
+            ...prev,
+            episodes: nextEps,
+            questionCount: nextEps.reduce((s, e) => s + e.questions.length, 0),
+          };
+        });
+        setAutoCalibrateMsg(null);
+        if (!res.alreadyCalibrated) {
+          const channelLabel = res.fetchChannel === 'openlist' ? 'OpenList' : '网盘直读';
+          showToast(`已通过${channelLabel}读取《${res.sourceFileName}》，自动切分 ${res.parsedCount} 道题目/考点！`);
+        }
+      } catch (err) {
+        setAutoCalibrateMsg((err as Error).message || '暂未能自动读取该集讲义');
+        if (force) showToast((err as Error).message);
+      } finally {
+        setAutoCalibrating(false);
+      }
+    },
+    [course, activeEpisode, mediaDuration, showToast]
+  );
+
+  // 打开无题目选集时，自动在后台从 OpenList / 网盘读取配套讲义切分题目与时间轴
+  useEffect(() => {
+    if (!course || !activeEpisode) return;
+    if (activeEpisode.questions.length > 0) {
+      setAutoCalibrateMsg(null);
+      return;
+    }
+    const key = `${course.id}:${activeEpisode.id}`;
+    if (autoCalibrateTriedRef.current.has(key)) return;
+    void runAutoCalibrate(false);
+  }, [course?.id, activeEpisode?.id, activeEpisode?.questions.length, runAutoCalibrate]);
+
   // 如果切到行测且停在材料 tab，则自动回当前题目
   useEffect(() => {
     if (!isShenlun && rightTab === 'materials') {
@@ -236,14 +288,16 @@ export const PlayerPage: React.FC = () => {
       streamInfo.streamUrl
   );
   const hlsRef = useRef<Hls | null>(null);
+  const wantPlayRef = useRef(false);
   const [effectiveVideoSrc, setEffectiveVideoSrc] = useState<string>('');
+  const [isBuffering, setIsBuffering] = useState(false);
   const trackedPlayEpRef = useRef<string | null>(null);
 
   useEffect(() => {
     setEffectiveVideoSrc(streamInfo?.streamUrl || '');
   }, [streamInfo?.streamUrl]);
 
-  // 挂载 hls.js 播放百度 M3U8 / OpenList M3U8 流（默认分片直连网盘 CDN，遇 CORS 自动回退签名分片代理）
+  // 挂载 hls.js 播放百度 M3U8 / OpenList M3U8 流（百度直连无 CORS 头，直接走签名分片代理避免首帧重置卡死）
   useEffect(() => {
     const video = videoRef.current;
     if (!isHlsMode || !streamInfo?.streamUrl || !video) {
@@ -254,7 +308,25 @@ export const PlayerPage: React.FC = () => {
       return;
     }
 
-    let usedFallback = false;
+    const preferProxy = streamInfo.provider === 'baidu' && Boolean(streamInfo.fallbackProxyStreamUrl);
+    const initialSrc = preferProxy ? streamInfo.fallbackProxyStreamUrl! : streamInfo.streamUrl;
+    let usedFallback = preferProxy;
+
+    const resumeIfWanted = () => {
+      if (wantPlayRef.current && video.paused) {
+        video.playbackRate = speed;
+        video
+          .play()
+          .then(() => {
+            setIsPlaying(true);
+            setIsBuffering(false);
+          })
+          .catch(() => {
+            setIsPlaying(false);
+          });
+      }
+    };
+
     if (Hls.isSupported()) {
       const hls = new Hls({
         enableWorker: true,
@@ -262,8 +334,12 @@ export const PlayerPage: React.FC = () => {
         maxBufferLength: 30,
       });
       hlsRef.current = hls;
-      hls.loadSource(streamInfo.streamUrl);
+      hls.loadSource(initialSrc);
       hls.attachMedia(video);
+      hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        setStreamError(null);
+        resumeIfWanted();
+      });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         const isCorsFragError =
           data.type === Hls.ErrorTypes.NETWORK_ERROR &&
@@ -281,7 +357,14 @@ export const PlayerPage: React.FC = () => {
           return;
         }
         if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
+          hls.recoverMediaError();
+          resumeIfWanted();
+          return;
+        }
+        wantPlayRef.current = false;
         setIsPlaying(false);
+        setIsBuffering(false);
         setStreamError('M3U8 视频流加载失败，可能因网盘凭证过期或风控，可点击重试或跳转原网盘播放。');
       });
       return () => {
@@ -295,7 +378,7 @@ export const PlayerPage: React.FC = () => {
     } else {
       setStreamError('当前浏览器不支持 HLS M3U8 播放，请更换 Chrome / Edge / Safari 或点击跳转原网盘播放。');
     }
-  }, [isHlsMode, streamInfo?.streamUrl, streamInfo?.fallbackProxyStreamUrl, showToast]);
+  }, [isHlsMode, streamInfo?.provider, streamInfo?.streamUrl, streamInfo?.fallbackProxyStreamUrl, showToast]);
 
   const trackVideoPlayOnce = useCallback(
     (type: 'video_play' | 'share_open' = 'video_play') => {
@@ -466,15 +549,31 @@ export const PlayerPage: React.FC = () => {
     if (handoutIntroVisible) setHandoutIntroVisible(false);
     setAutoPauseBanner(false);
     if (useRealVideo && videoRef.current) {
-      if (videoRef.current.paused) {
-        videoRef.current.playbackRate = speed;
-        videoRef.current.play().catch(() => {});
-        setIsPlaying(true);
-        trackVideoPlayOnce('video_play');
+      const v = videoRef.current;
+      if (v.paused) {
+        wantPlayRef.current = true;
+        v.playbackRate = speed;
+        setIsBuffering(v.readyState < 3);
+        v.play()
+          .then(() => {
+            setIsPlaying(true);
+            setIsBuffering(false);
+            trackVideoPlayOnce('video_play');
+          })
+          .catch(() => {
+            // If manifest/segments are still loading, MANIFEST_PARSED / onCanPlay will auto-start
+            if (v.readyState >= 3) {
+              wantPlayRef.current = false;
+              setIsPlaying(false);
+              setIsBuffering(false);
+            }
+          });
       } else {
-        videoRef.current.pause();
+        wantPlayRef.current = false;
+        v.pause();
         setIsPlaying(false);
-        persistHistory(videoRef.current.currentTime);
+        setIsBuffering(false);
+        persistHistory(v.currentTime);
       }
     } else {
       setIsPlaying((prev) => {
@@ -858,8 +957,22 @@ export const PlayerPage: React.FC = () => {
                 <video
                   ref={videoRef}
                   src={isHlsMode ? undefined : effectiveVideoSrc || streamInfo!.streamUrl}
-                  className="w-full h-full object-contain bg-black"
+                  playsInline
+                  onClick={togglePlay}
+                  className="w-full h-full object-contain bg-black cursor-pointer"
                   onLoadedMetadata={handleVideoLoadedMetadata}
+                  onCanPlay={(e) => {
+                    setIsBuffering(false);
+                    if (wantPlayRef.current && e.currentTarget.paused) {
+                      e.currentTarget.playbackRate = speed;
+                      e.currentTarget.play().catch(() => {});
+                    }
+                  }}
+                  onWaiting={() => setIsBuffering(true)}
+                  onPlaying={() => {
+                    setIsPlaying(true);
+                    setIsBuffering(false);
+                  }}
                   onError={handleVideoError}
                   onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
                   onPlay={() => {
@@ -1143,8 +1256,18 @@ export const PlayerPage: React.FC = () => {
                 </div>
               )}
 
+              {/* 缓冲加载提示 */}
+              {useRealVideo && isBuffering && !handoutIntroVisible && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
+                  <div className="px-3.5 py-2 rounded-full bg-black/70 text-white text-xs font-medium flex items-center gap-2 backdrop-blur-xs">
+                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#00AEEC]" />
+                    <span>正在加载网盘视频分片...</span>
+                  </div>
+                </div>
+              )}
+
               {/* 中央播放键 */}
-              {!isPlaying && !handoutIntroVisible && !isShareRedirectMode && (
+              {!isPlaying && !isBuffering && !handoutIntroVisible && !isShareRedirectMode && (
                 <button
                   onClick={togglePlay}
                   className="absolute inset-0 m-auto w-14 h-14 rounded-full bg-black/55 hover:bg-[#FB7299] text-white flex items-center justify-center transition-all backdrop-blur-xs border border-white/20 shadow-lg"
@@ -1809,16 +1932,42 @@ export const PlayerPage: React.FC = () => {
               </button>
             </div>
 
-            {/* 面板 1：当前题目与选项（若真实网盘课程尚未录入题干，则展示配套讲义与校准引导） */}
+            {/* 面板 1：当前题目与选项（若真实网盘课程尚未录入题干，则自动从 OpenList/网盘读取讲义校准） */}
             {rightTab === 'current' && !currentQuestion && (
               <div className="p-5 space-y-4 text-xs">
-                <div className="rounded-xl bg-[#F6F7F8] border border-[#E3E5E7] p-4 space-y-2">
-                  <div className="font-bold text-sm text-[#18191C]">本集已同步网盘视频与配套讲义</div>
+                <div className="rounded-xl bg-[#F6F7F8] border border-[#E3E5E7] p-4 space-y-2.5">
+                  <div className="font-bold text-sm text-[#18191C] flex items-center justify-between gap-2">
+                    <span>{autoCalibrating ? '正在自动读取讲义并切分题目...' : '本集已同步网盘视频与配套讲义'}</span>
+                    {autoCalibrating && <RefreshCw className="w-4 h-4 animate-spin text-[#00AEEC] shrink-0" />}
+                  </div>
                   <p className="text-[#61666D] leading-relaxed">
                     视频文件：<span className="font-mono text-[#18191C]">{activeEpisode.remoteFileName}</span>
-                    <br />
-                    当前尚未录入本集逐题时间轴，你可以先转存下方配套讲义对照听课，或在「管理后台 → AI 题目校准台」为本集补充题目时间轴。
+                    {autoCalibrateMsg && (
+                      <>
+                        <br />
+                        <span className={autoCalibrating ? 'text-[#00AEEC] font-medium' : 'text-amber-600'}>
+                          {autoCalibrateMsg}
+                        </span>
+                      </>
+                    )}
                   </p>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      disabled={autoCalibrating}
+                      onClick={() => void runAutoCalibrate(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#FB7299] hover:opacity-90 disabled:opacity-50 text-white font-semibold transition-opacity"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${autoCalibrating ? 'animate-spin' : ''}`} />
+                      <span>{autoCalibrating ? '正在读取讲义...' : '从 OpenList / 网盘读取讲义自动校准'}</span>
+                    </button>
+                    <button
+                      onClick={() => setNearbyHandoutsOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E3E5E7] hover:border-[#00AEEC] text-[#18191C] font-medium"
+                    >
+                      <FolderSearch className="w-3.5 h-3.5 text-[#00AEEC]" />
+                      <span>按视频位置找讲义</span>
+                    </button>
+                  </div>
                 </div>
 
                 {activeEpisode.handoutFiles && activeEpisode.handoutFiles.length > 0 && (
