@@ -142,7 +142,7 @@ export const PlayerPage: React.FC = () => {
 
   // Handout intro & transfer state
   const [handoutIntroVisible, setHandoutIntroVisible] = useState(() => !(Number(searchParams.get('t') || 0) > 0));
-  const [selectedHandoutDrive, setSelectedHandoutDrive] = useState<CloudProvider | 'local'>(activeCloudProvider || 'baidu');
+  const [selectedHandoutDrive, setSelectedHandoutDrive] = useState<CloudProvider>(activeCloudProvider || 'baidu');
   const [savedDrivesByEp, setSavedDrivesByEp] = useState<Record<string, string[]>>({});
   const [barDriveMenuOpen, setBarDriveMenuOpen] = useState(false);
   const [questionPickerOpen, setQuestionPickerOpen] = useState(false);
@@ -246,8 +246,8 @@ export const PlayerPage: React.FC = () => {
     [course, activeEpId]
   );
 
-  // 仅显示已配置好的网盘（或当前课程真实归属的分享源网盘），隐藏未配置网盘
-  const availableHandoutDrives = useMemo<(CloudProvider | 'local')[]>(() => {
+  // 仅显示已配置好的网盘（或当前课程真实归属的分享源网盘），讲义仅支持网盘转存，不提供本地 PDF 下载
+  const availableHandoutDrives = useMemo<CloudProvider[]>(() => {
     const configuredSet = new Set(configuredProviders);
     const courseProv = course?.shareSource?.provider;
     const linkProviders = (activeEpisode?.handoutLinks || [])
@@ -270,12 +270,12 @@ export const PlayerPage: React.FC = () => {
         if (!picked.includes(p)) picked.push(p);
       }
     }
-    return [...picked, 'local'];
+    return picked.length > 0 ? picked : ['baidu'];
   }, [configuredProviders, course?.shareSource?.provider, course?.shareSource?.liveMode, activeEpisode?.handoutLinks]);
 
   useEffect(() => {
     if (!availableHandoutDrives.includes(selectedHandoutDrive)) {
-      setSelectedHandoutDrive(availableHandoutDrives[0] || 'local');
+      setSelectedHandoutDrive(availableHandoutDrives[0] || 'baidu');
     }
   }, [availableHandoutDrives, selectedHandoutDrive]);
 
@@ -946,7 +946,7 @@ export const PlayerPage: React.FC = () => {
     setStreamError('网盘视频流加载失败，可能因分享链接失效或防盗链过期，请点击重试或跳转原网盘播放。');
   };
 
-  const handleHandoutTransfer = async (provider: CloudProvider | 'local') => {
+  const handleHandoutTransfer = async (provider: CloudProvider) => {
     if (!course || !activeEpisode) return;
     setSelectedHandoutDrive(provider);
     setBarDriveMenuOpen(false);
@@ -1797,8 +1797,8 @@ export const PlayerPage: React.FC = () => {
                   <div className="absolute left-0 top-full mt-1.5 z-30 w-52 rounded-xl bg-white border border-[#E3E5E7] shadow-xl p-1.5 space-y-0.5">
                     <div className="px-2 py-1 text-[#61666D] font-medium">选择讲义转存目标：</div>
                     {availableHandoutDrives.map((d) => {
-                      const label = d === 'local' ? '直接下载本地 PDF' : CLOUD_PROVIDER_META[d].label;
-                      const color = d === 'local' ? '#FB7299' : CLOUD_PROVIDER_META[d].color;
+                      const label = CLOUD_PROVIDER_META[d].label;
+                      const color = CLOUD_PROVIDER_META[d].color;
                       const done = savedDrives.includes(d);
                       return (
                         <button
@@ -2853,8 +2853,8 @@ export const PlayerPage: React.FC = () => {
                   {availableHandoutDrives.map((d) => {
                     const active = selectedHandoutDrive === d;
                     const done = savedDrives.includes(d);
-                    const label = d === 'local' ? '本地PDF' : CLOUD_PROVIDER_META[d].label;
-                    const color = d === 'local' ? '#FB7299' : CLOUD_PROVIDER_META[d].color;
+                    const label = CLOUD_PROVIDER_META[d].label;
+                    const color = CLOUD_PROVIDER_META[d].color;
                     return (
                       <button
                         key={d}
@@ -2887,9 +2887,7 @@ export const PlayerPage: React.FC = () => {
                   <span>
                     {savedDrives.includes(selectedHandoutDrive)
                       ? '✓ 已转存该目标'
-                      : selectedHandoutDrive === 'local'
-                        ? '立即下载本地 PDF'
-                        : `一键转存到 ${CLOUD_PROVIDER_META[selectedHandoutDrive].label}`}
+                      : `一键转存到 ${CLOUD_PROVIDER_META[selectedHandoutDrive].label}`}
                   </span>
                 </button>
                 <button

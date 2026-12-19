@@ -1,5 +1,5 @@
 import React from 'react';
-import { X, ExternalLink, Download } from 'lucide-react';
+import { X, ExternalLink } from 'lucide-react';
 import { useApp } from '../context/AppContext';
 import { CLOUD_PROVIDER_META, type CloudProvider } from '../types';
 
@@ -8,7 +8,7 @@ interface HandoutTransferModalProps {
   fileName: string;
   providers?: CloudProvider[];
   onClose: () => void;
-  onSelectProvider: (provider: CloudProvider | 'local') => void;
+  onSelectProvider: (provider: CloudProvider) => void;
 }
 
 export const HandoutTransferModal: React.FC<HandoutTransferModalProps> = ({
@@ -61,16 +61,6 @@ export const HandoutTransferModal: React.FC<HandoutTransferModalProps> = ({
                 </button>
               );
             })}
-            <button
-              onClick={() => onSelectProvider('local')}
-              className="w-full px-3 py-2.5 rounded-xl bg-[#F6F7F8] hover:border-[#FB7299] border border-[#E3E5E7] flex items-center justify-between transition-colors"
-            >
-              <span className="inline-flex items-center gap-2 font-semibold text-[#18191C]">
-                <Download className="w-3.5 h-3.5 text-[#FB7299]" />
-                直接下载本地讲义
-              </span>
-              <span className="text-[#00AEEC] font-semibold">立即下载</span>
-            </button>
           </div>
         </div>
       </div>

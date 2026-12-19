@@ -284,7 +284,7 @@ export const api = {
       `/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/stream-info`
     );
   },
-  transferHandout(courseId: string, episodeId: string, provider: CloudProvider | 'local') {
+  transferHandout(courseId: string, episodeId: string, provider: CloudProvider) {
     return request<{
       ok: boolean;
       provider: string;

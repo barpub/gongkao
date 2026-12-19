@@ -4,7 +4,6 @@ import { z } from 'zod';
 import type { Adapters } from './adapters/index.js';
 import { bearer, readJson } from './adapters/metadata.js';
 import { applyAnalyticsEvent } from './analytics.js';
-import { renderHandoutBuffer } from './handout.js';
 import { ApiError, findEpisode } from './model.js';
 import type { JsonStore } from './store.js';
 import type { CloudProvider, HandoutLink } from './types.js';
@@ -39,13 +38,16 @@ function transferPage(res: Response, link: HandoutLink, fileName: string, downlo
     'Cache-Control': 'private, no-store', 'Referrer-Policy': 'no-referrer',
     'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
   });
+  const steps = download
+    ? `<li><a href="${escapeHtml(download)}" download>下载文件</a>${temporary ? '（链接在生成后 10 分钟内有效）' : ''}</li>
+<li><a href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer">打开${link.label}</a>，选择“上传”并选中刚下载的文件。</li>`
+    : `<li><a href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer">打开${link.label}</a>，直接一键转存本课讲义（不提供本地 PDF 下载）。</li>`;
   res.type('html').send(`<!doctype html><html lang="zh-CN"><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1"><title>转存到${link.label}</title>
 <style>body{font:16px/1.7 "PingFang SC","Microsoft YaHei",Roboto,sans-serif;color:#18191c;margin:12vh auto;padding:0 24px;max-width:36rem}
 h1{font-size:1.5rem}p{overflow-wrap:anywhere;color:#61666d}a{color:#006e9b;font-weight:600}li{margin:16px 0}</style>
 <main><h1>转存到${link.label}</h1><p>${escapeHtml(fileName)}</p><ol>
-<li><a href="${escapeHtml(download)}" download>下载文件</a>${temporary ? '（链接在生成后 10 分钟内有效）' : ''}</li>
-<li><a href="${escapeHtml(link.url)}" target="_blank" rel="noopener noreferrer">打开${link.label}</a>，选择“上传”并选中刚下载的文件。</li>
+${steps}
 </ol></main></html>`);
 }
 
@@ -101,18 +103,19 @@ export class Transfers {
     });
     const path = '/courses/:courseId/episodes/:episodeId/handout';
     router.get(path, async (req, res) => {
-      const { course, episode } = findEpisode(store.data, req.params.courseId, req.params.episodeId);
+      const { episode } = findEpisode(store.data, req.params.courseId, req.params.episodeId);
       const destination = queryText(req.query.provider);
-      if (destination && destination !== 'local') {
-        const link = this.adapters[provider.parse(destination)].transferLink();
-        transferPage(res, link, episode.handoutFileName, `/api/courses/${course.id}/episodes/${episode.id}/handout`);
-        return;
+      if (!destination || destination === 'local') {
+        throw new ApiError(403, '本平台讲义仅支持网盘一键转存，不提供本地 PDF 直接下载');
       }
-      const pdfBytes = await renderHandoutBuffer(course, episode, this.env);
-      res.attachment(episode.handoutFileName).type('application/pdf').send(pdfBytes);
+      const link = this.adapters[provider.parse(destination)].transferLink();
+      transferPage(res, link, episode.handoutFileName, '');
     });
     router.post(`${path}-transfer`, async (req, res) => {
       const { provider: destination } = targetSchema.parse(req.body);
+      if (destination === 'local') {
+        throw new ApiError(403, '本平台讲义仅支持网盘一键转存，不提供本地 PDF 直接下载');
+      }
       const { course, episode } = findEpisode(store.data, req.params.courseId, req.params.episodeId);
       const link = episode.handoutLinks.find(item => item.provider === destination);
       if (!link) throw new ApiError(404, '尚未配置此讲义');
@@ -128,7 +131,7 @@ export class Transfers {
       const transferUrl = local ? absolute(req, this.env, link.url) : link.url;
       let message = `已打开${link.label}分享，请在网盘中确认转存`;
       if (link.extractCode) message += `（提取码 ${link.extractCode}）`;
-      if (local) message = destination === 'local' ? '正在下载空白讲义 PDF' : `请下载讲义并上传到${link.label}`;
+      if (local) message = `请打开${link.label}完成讲义转存`;
       res.json({ ok: true, provider: destination, transferUrl, extractCode: link.extractCode, fileName: episode.handoutFileName, message });
     });
     return router;

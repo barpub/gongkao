@@ -173,7 +173,7 @@ export const HomePage: React.FC = () => {
     setSearchParams(next, { replace: true });
   };
 
-  const handleTransferSelect = async (provider: CloudProvider | 'local') => {
+  const handleTransferSelect = async (provider: CloudProvider) => {
     if (!transferTarget) return;
     try {
       const res = await api.transferHandout(transferTarget.courseId, transferTarget.episodeId, provider);

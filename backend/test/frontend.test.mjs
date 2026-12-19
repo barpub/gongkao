@@ -52,7 +52,7 @@ test('直接运行现有 frontend/src/services/api.ts 的完整 HTTP 请求流�
   const ep = course.episodes[0];
   const ref = { courseId: course.id, episodeId: ep.id };
   assert.equal((await api.getEpisodeStreamInfo(course.id, ep.id)).mode, 'demo_canvas');
-  assert.equal((await api.transferHandout(course.id, ep.id, 'local')).ok, true);
+  assert.equal((await api.transferHandout(course.id, ep.id, 'baidu')).ok, true);
   const saved = await api.saveHistory({ ...ref, currentSec: 90, durationSec: ep.durationSec, lastQuestionLabel: '第1题' });
   assert.equal((await api.listHistory()).items[0].id, saved.item.id);
   await api.deleteHistory(saved.item.id);

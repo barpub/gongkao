@@ -201,7 +201,7 @@ test('考公笔记编辑、JSON 与 Markdown 下载、兼容两种前端 v1 笔�
   assert.equal((await json('/notes?' + scope, { token })).items.length, 2);
 });
 
-test('笔记和讲义可选择五个网盘，临时笔记下载和本地空白 PDF 可用', async t => {
+test('笔记和讲义可选择五个网盘，临时笔记下载可用，讲义禁止本地 PDF 直接下载', async t => {
   const { json, login, dir } = await fixture(t);
   const { token } = await login();
   const { course } = await json('/courses/c2');
@@ -225,13 +225,8 @@ test('笔记和讲义可选择五个网盘，临时笔记下载和本地空白 P
     assert.equal((await fetch(result.transferUrl + 'a')).status, 404);
   }
   await json(handout, { method: 'POST', body: { provider: 'bad' } }, 400);
-  const local = await json(handout, { method: 'POST', body: { provider: 'local' } });
-  const response = await fetch(local.transferUrl);
-  assert.equal(response.status, 200);
-  assert.match(response.headers.get('content-type'), /application\/pdf/);
-  const pdf = Buffer.from(await response.arrayBuffer());
-  assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
-  assert.ok(pdf.toString('latin1').endsWith('%%EOF\n'));
+  await json(handout, { method: 'POST', body: { provider: 'local' } }, 403);
+  await json(`/courses/c2/episodes/${ep.id}/handout`, {}, 403);
   assert.deepEqual(await readdir(dir), ['store.json']);
 });
 
