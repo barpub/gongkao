@@ -519,6 +519,18 @@ export const api = {
       config?: CloudConfigView;
     }>(`/api/admin/cloud/baidu-qr/poll?sign=${encodeURIComponent(sign)}`);
   },
+  startQuarkQrLogin() {
+    return request<{ sign: string; qrImageDataUrl: string; expiresInSec: number }>('/api/admin/cloud/quark-qr/start', {
+      method: 'POST',
+    });
+  },
+  pollQuarkQrLogin(sign: string) {
+    return request<{
+      status: 'waiting' | 'scanned' | 'confirmed' | 'expired';
+      message: string;
+      config?: CloudConfigView;
+    }>(`/api/admin/cloud/quark-qr/poll?sign=${encodeURIComponent(sign)}`);
+  },
   testOpenlistConnection() {
     return request<{ ok: boolean; entryCount: number; message: string }>('/api/admin/cloud-config/test-openlist', {
       method: 'POST',

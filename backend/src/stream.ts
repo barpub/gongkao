@@ -602,7 +602,7 @@ export class StreamProxy {
         }
       }
 
-      // 2b. Baidu official /api/streaming & /share/streaming M3U8 playlist (only ~8KB fetched by server, TS segments direct or auto-fallback signed proxy on CORS).
+      // 2b. Baidu & Quark official M3U8 playlist (low-bitrate HLS + adaptive quality switching, zero local disk).
       if (canM3u8) {
         try {
           await this.fetchM3u8(entry, file);
@@ -617,10 +617,13 @@ export class StreamProxy {
             resolvedAt: new Date().toISOString(),
             expiresInSec: m3u8Lifetime,
             remoteFileName: file.name,
-            note: '百度 M3U8 流畅播放（HLS 站内无缝解码，不占用服务器本地硬盘）。',
+            note:
+              source.provider === 'quark'
+                ? '夸克 M3U8 低码率流畅播放（支持弱网自动降画质，不占用服务器本地硬盘）。'
+                : '百度 M3U8 流畅播放（HLS 站内无缝解码，不占用服务器本地硬盘）。',
           };
         } catch (err) {
-          console.warn(`[stream] Baidu M3U8 fallback for ${source.id}/${file.id}:`, (err as Error)?.message || err);
+          console.warn(`[stream] ${source.provider} M3U8 fallback for ${source.id}/${file.id}:`, (err as Error)?.message || err);
           // Gracefully degrade below so learners never hit a broken black screen when Cookie expires.
         }
       }

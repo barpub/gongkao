@@ -4,6 +4,7 @@ import { parseShareUrl } from './adapters/share.js';
 import { buildAnalyticsSummary } from './analytics.js';
 import { account } from './auth.js';
 import { pollBaiduQrLogin, startBaiduQrLogin } from './baidu-qr.js';
+import { pollQuarkQrLogin, startQuarkQrLogin } from './quark-qr.js';
 import { handoutMeta } from './catalog.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
 import { serveCourseCover, serveEpisodeCover } from './cover.js';
@@ -656,6 +657,59 @@ export function courseRoutes(
         status: result.status,
         message: result.message,
         config: cloudConfig.toView(await currentStorages()),
+      });
+      return;
+    }
+    res.json({ status: result.status, message: result.message });
+  });
+  router.post('/admin/cloud/quark-qr/start', async (_req, res) => {
+    res.json(await startQuarkQrLogin());
+  });
+  router.get('/admin/cloud/quark-qr/poll', async (req, res) => {
+    if (!cloudConfig) throw new ApiError(500, '运行时配置服务未初始化');
+    const sign = queryText(req.query.sign);
+    if (!sign) throw new ApiError(400, '缺少扫码标识 sign');
+    const result = await pollQuarkQrLogin(sign);
+    if (result.status === 'confirmed' && result.cookie) {
+      const now = new Date().toISOString();
+      await store.update(db => {
+        const next = { ...(db.cloudConfig ?? {}), updatedAt: now };
+        next.quarkCookie = result.cookie;
+        const enabled = new Set<CloudProvider>(next.enabledProviders ?? ['baidu', 'quark', 'uc', 'aliyun', '123pan']);
+        enabled.add('quark');
+        next.enabledProviders = [...enabled];
+        delete next.lastAuthError;
+        db.cloudConfig = next;
+        for (const entry of db.catalog) {
+          if (entry.source.provider === 'quark' && entry.source.liveMode === 'live_share') {
+            entry.course.playbackMode = 'baidu_m3u8';
+            entry.course.updatedAt = now;
+          }
+        }
+      });
+      // Also auto-mount Quark in embedded OpenList when running (best-effort)
+      if (embeddedOpenlist?.running) {
+        await embeddedOpenlist
+          .mountProvider({ provider: 'quark', mountPath: '/kaogong/quark/default', cookie: result.cookie, rootFolder: '0' })
+          .catch(() => {});
+      }
+      stream?.clearCache();
+      storagesCache = null;
+      const firstQuark = store.data.catalog.find(e => e.source.provider === 'quark');
+      if (firstQuark) {
+        hub.broadcast('share_updated', {
+          sourceId: firstQuark.source.id,
+          courseId: firstQuark.course.id,
+          provider: 'quark',
+          shareUrl: firstQuark.source.shareUrl,
+          changeSummary: '夸克网盘已扫码登录，站内低码率 M3U8 流畅播放已热生效',
+          updatedAt: now,
+        });
+      }
+      res.json({
+        status: result.status,
+        message: result.message,
+        config: cloudConfig.toView(await currentStorages(true)),
       });
       return;
     }

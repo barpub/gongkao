@@ -529,11 +529,12 @@ export const PlayerPage: React.FC = () => {
       return;
     }
 
-    const preferProxy = streamInfo.provider === 'baidu' && Boolean(streamInfo.fallbackProxyStreamUrl);
+    const supportsAdaptiveHls = streamInfo.provider === 'baidu' || streamInfo.provider === 'quark';
+    const preferProxy = supportsAdaptiveHls && Boolean(streamInfo.fallbackProxyStreamUrl);
     const baseSrc = preferProxy ? streamInfo.fallbackProxyStreamUrl! : streamInfo.streamUrl;
-    const initialSrc = streamInfo.provider === 'baidu' ? appendQualityParam(baseSrc, activeQuality) : baseSrc;
+    const initialSrc = supportsAdaptiveHls ? appendQualityParam(baseSrc, activeQuality) : baseSrc;
     const fallbackSrc = streamInfo.fallbackProxyStreamUrl
-      ? streamInfo.provider === 'baidu'
+      ? supportsAdaptiveHls
         ? appendQualityParam(streamInfo.fallbackProxyStreamUrl, activeQuality)
         : streamInfo.fallbackProxyStreamUrl
       : undefined;
@@ -555,7 +556,7 @@ export const PlayerPage: React.FC = () => {
     };
 
     const tryAutoDowngrade = (reason: string): boolean => {
-      if (streamInfo.provider !== 'baidu') return false;
+      if (streamInfo.provider !== 'baidu' && streamInfo.provider !== 'quark') return false;
       const now = Date.now();
       if (now - lastDowngradeAtRef.current < 15_000) return false;
       const curIdx = QUALITY_ORDER.indexOf(activeQuality);
@@ -1583,7 +1584,7 @@ export const PlayerPage: React.FC = () => {
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {isHlsMode && streamInfo?.provider === 'baidu' && (
+                    {isHlsMode && (streamInfo?.provider === 'baidu' || streamInfo?.provider === 'quark') && (
                       <div className="relative">
                         <button
                           onClick={() => {

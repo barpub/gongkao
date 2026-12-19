@@ -4,9 +4,9 @@ import type { BaiduM3u8Quality, CloudProvider, HandoutLink, ShareSource } from '
 export const providers = ['baidu', 'quark', 'uc', 'aliyun', '123pan'] as const;
 const mediaDomains: Record<CloudProvider, string[]> = {
   baidu: ['pan.baidu.com', 'pcs.baidu.com', 'baidupcs.com', 'bcebos.com', 'bdstatic.com'],
-  quark: ['quark.cn'],
-  uc: ['uc.cn'],
-  aliyun: ['alipan.com', 'aliyundrive.com', 'aliyundrive.net'],
+  quark: ['quark.cn', 'uc.cn', 'aliyuncs.com', 'alipan.com'],
+  uc: ['uc.cn', 'aliyuncs.com'],
+  aliyun: ['alipan.com', 'aliyundrive.com', 'aliyundrive.net', 'aliyuncs.com'],
   '123pan': ['123pan.com', '123pan.cn', '123panwo.com', '123panw.com', '123865.com', '123684.com'],
 };
 

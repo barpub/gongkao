@@ -1,8 +1,9 @@
 import { z } from 'zod';
-import { ApiError } from '../model.js';
+import { ApiError, type RemoteFile } from '../model.js';
+import type { BaiduM3u8Quality } from '../types.js';
 import { BaseShareAdapter, type NativeItem, type ShareSession } from './base.js';
 import { browserAgent, fileSize, modified, readJson, remoteId } from './metadata.js';
-import { parseShareUrl, type SourceConfig } from './share.js';
+import { parseShareUrl, type M3u8Playlist, type SourceConfig, type StreamTarget } from './share.js';
 
 const tokenSchema = z.object({ data: z.object({ stoken: z.string().min(1) }) });
 const detailSchema = z.object({
@@ -17,6 +18,9 @@ const detailSchema = z.object({
 });
 const link = z.object({ download_url: z.string().min(1) });
 const linkSchema = z.object({ data: z.union([link, z.array(link).min(1)]) });
+
+const QUARK_PC_API = 'https://drive-pc.quark.cn';
+const QUARK_TEMP_DIR_NAME = 'kaogong_stream_cache';
 
 abstract class CloudDriveAdapter extends BaseShareAdapter {
   protected abstract readonly api: string;
@@ -102,6 +106,289 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
   protected readonly publicApi = 'https://drive-h.quark.cn';
   protected readonly client = 'ucpro';
   protected readonly referer = 'https://pan.quark.cn/';
+
+  private tempDirCache?: { cookieKey: string; fid: string; expiresAt: number };
+  private savedFidCache = new Map<string, { fid: string; expiresAt: number }>();
+
+  canM3u8(source: SourceConfig): boolean {
+    const parsed = parseShareUrl(source.shareUrl, this.provider);
+    return !parsed.demo && Boolean(this.currentCookie());
+  }
+
+  private quarkHeaders(): Record<string, string> {
+    return {
+      'User-Agent': browserAgent,
+      'Content-Type': 'application/json',
+      Referer: this.referer,
+      Origin: 'https://pan.quark.cn',
+      Cookie: this.currentCookie(),
+    };
+  }
+
+  private async ensureTempDirFid(): Promise<string> {
+    const ck = this.currentCookie().slice(0, 48);
+    if (this.tempDirCache && this.tempDirCache.cookieKey === ck && this.tempDirCache.expiresAt > Date.now()) {
+      return this.tempDirCache.fid;
+    }
+    const listRes = await fetch(
+      `${QUARK_PC_API}/1/clouddrive/file/sort?pr=ucpro&fr=pc&pdir_fid=0&_page=1&_size=100&_fetch_total=1&_sort=file_type:asc,updated_at:desc`,
+      { headers: this.quarkHeaders(), signal: AbortSignal.timeout(10_000) },
+    );
+    const listJson = (await listRes.json().catch(() => ({}))) as {
+      data?: { list?: Array<{ fid?: string; file_name?: string; dir?: boolean }> };
+    };
+    const existing = listJson.data?.list?.find(item => item.dir && item.file_name === QUARK_TEMP_DIR_NAME);
+    if (existing?.fid) {
+      this.tempDirCache = { cookieKey: ck, fid: existing.fid, expiresAt: Date.now() + 30 * 60_000 };
+      return existing.fid;
+    }
+    const mkRes = await fetch(`${QUARK_PC_API}/1/clouddrive/file?pr=ucpro&fr=pc`, {
+      method: 'POST',
+      headers: this.quarkHeaders(),
+      body: JSON.stringify({ pdir_fid: '0', file_name: QUARK_TEMP_DIR_NAME, dir_path: '', dir_init_lock: false }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const mkJson = (await mkRes.json().catch(() => ({}))) as { data?: { fid?: string } };
+    const fid = mkJson.data?.fid;
+    if (!fid) throw new ApiError(502, '夸克网盘创建临时流媒体目录失败，请检查 Cookie 是否有效');
+    this.tempDirCache = { cookieKey: ck, fid, expiresAt: Date.now() + 30 * 60_000 };
+    return fid;
+  }
+
+  private async lookupShareFidToken(
+    shareId: string,
+    passcode: string,
+    targetFid: string,
+    folderPath?: string,
+  ): Promise<{ stoken: string; fidToken: string } | null> {
+    const tokRes = await fetch(
+      `${QUARK_PC_API}/1/clouddrive/share/sharepage/token?pr=ucpro&fr=pc`,
+      {
+        method: 'POST',
+        headers: this.quarkHeaders(),
+        body: JSON.stringify({ pwd_id: shareId, passcode }),
+        signal: AbortSignal.timeout(10_000),
+      },
+    );
+    const tokJson = (await tokRes.json().catch(() => ({}))) as { data?: { stoken?: string } };
+    const stoken = tokJson.data?.stoken;
+    if (!stoken) return null;
+
+    const listDir = async (pdirFid: string) => {
+      const items: Array<{ fid: string; file_name: string; dir?: boolean; file_type?: number; share_fid_token?: string }> = [];
+      for (let page = 1; page <= 20; page++) {
+        const u = new URL(`${QUARK_PC_API}/1/clouddrive/share/sharepage/detail`);
+        u.searchParams.set('pr', 'ucpro');
+        u.searchParams.set('fr', 'pc');
+        u.searchParams.set('pwd_id', shareId);
+        u.searchParams.set('stoken', stoken);
+        u.searchParams.set('pdir_fid', pdirFid);
+        u.searchParams.set('_page', String(page));
+        u.searchParams.set('_size', '100');
+        u.searchParams.set('_fetch_total', '1');
+        const r = await fetch(u, { headers: this.quarkHeaders(), signal: AbortSignal.timeout(10_000) });
+        const j = (await r.json().catch(() => ({}))) as {
+          data?: { list?: typeof items };
+          metadata?: { _total?: number };
+        };
+        const batch = j.data?.list || [];
+        items.push(...batch);
+        const total = Number(j.metadata?._total);
+        if ((Number.isFinite(total) && items.length >= total) || batch.length < 100 || batch.length === 0) break;
+      }
+      return items;
+    };
+
+    // Walk along folderPath segments first so we hit the target directory directly in O(depth) calls
+    const segs = (folderPath || '').split('/').filter(Boolean);
+    let curFid = '0';
+    for (const seg of segs) {
+      const children = await listDir(curFid);
+      const hit = children.find(c => c.fid === targetFid);
+      if (hit?.share_fid_token) return { stoken, fidToken: hit.share_fid_token };
+      const sub = children.find(c => (c.dir ?? c.file_type === 0) && c.file_name === seg);
+      if (!sub) break;
+      curFid = sub.fid;
+    }
+
+    // BFS up to 2 levels under curFid (handles subdirectories inside course branch)
+    const queue: Array<{ fid: string; depth: number }> = [{ fid: curFid, depth: 0 }];
+    while (queue.length > 0) {
+      const { fid, depth } = queue.shift()!;
+      const children = await listDir(fid);
+      const hit = children.find(c => c.fid === targetFid);
+      if (hit?.share_fid_token) return { stoken, fidToken: hit.share_fid_token };
+      if (depth < 2) {
+        for (const c of children) {
+          if (c.dir ?? c.file_type === 0) queue.push({ fid: c.fid, depth: depth + 1 });
+        }
+      }
+    }
+    return null;
+  }
+
+  private async ensureOwnDriveFid(source: SourceConfig, file: RemoteFile): Promise<string> {
+    const { shareId, password } = parseShareUrl(source.shareUrl, this.provider);
+    const cacheKey = `${shareId}:${file.id}`;
+    const cached = this.savedFidCache.get(cacheKey);
+    if (cached && cached.expiresAt > Date.now()) return cached.fid;
+
+    const pdirFid = await this.ensureTempDirFid();
+    const shareInfo = await this.lookupShareFidToken(
+      shareId,
+      source.extractCode || password || '',
+      file.id,
+      file.fullPath ? file.fullPath.slice(0, file.fullPath.lastIndexOf('/')) : source.folderPath,
+    );
+    if (!shareInfo) throw new ApiError(502, '无法定位夸克分享文件标识，请确认分享链接有效');
+
+    const saveRes = await fetch(`${QUARK_PC_API}/1/clouddrive/share/sharepage/save?pr=ucpro&fr=pc`, {
+      method: 'POST',
+      headers: this.quarkHeaders(),
+      body: JSON.stringify({
+        fid_list: [file.id],
+        fid_token_list: [shareInfo.fidToken],
+        to_pdir_fid: pdirFid,
+        pwd_id: shareId,
+        stoken: shareInfo.stoken,
+        pdir_fid: '0',
+        scene: 'link',
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    const saveJson = (await saveRes.json().catch(() => ({}))) as {
+      code?: number;
+      message?: string;
+      data?: { task_id?: string };
+    };
+    const taskId = saveJson.data?.task_id;
+    if (!taskId) {
+      throw new ApiError(502, `夸克云端预载播放失败：${saveJson.message || `code=${saveJson.code}`}`);
+    }
+
+    // Poll async save task (usually completes in 0.4–1.2s)
+    for (let i = 0; i < 12; i++) {
+      const tRes = await fetch(
+        `${QUARK_PC_API}/1/clouddrive/task?pr=ucpro&fr=pc&task_id=${encodeURIComponent(taskId)}&retry_index=${i}`,
+        { headers: this.quarkHeaders(), signal: AbortSignal.timeout(8_000) },
+      );
+      const tJson = (await tRes.json().catch(() => ({}))) as {
+        data?: { status?: number; save_as?: { save_as_top_fids?: string[] } };
+      };
+      const savedFid = tJson.data?.save_as?.save_as_top_fids?.[0];
+      if (tJson.data?.status === 2 && savedFid) {
+        if (this.savedFidCache.size > 120) this.savedFidCache.delete(this.savedFidCache.keys().next().value!);
+        this.savedFidCache.set(cacheKey, { fid: savedFid, expiresAt: Date.now() + 30 * 60_000 });
+        return savedFid;
+      }
+      await new Promise(r => setTimeout(r, 400));
+    }
+    throw new ApiError(502, '夸克云端转码预载超时，请稍后重试');
+  }
+
+  private async requestPlayM3u8(fid: string, qualityOverride?: BaiduM3u8Quality): Promise<M3u8Playlist | null> {
+    const res = await fetch(`${QUARK_PC_API}/1/clouddrive/file/v2/play?pr=ucpro&fr=pc`, {
+      method: 'POST',
+      headers: this.quarkHeaders(),
+      body: JSON.stringify({
+        fid,
+        resolutions: 'low,normal,high,super',
+        supports: 'fmp4,m3u8',
+      }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    const json = (await res.json().catch(() => ({}))) as {
+      code?: number;
+      data?: {
+        video_list?: Array<{
+          resolution?: string;
+          video_info?: { url?: string; success?: boolean };
+        }>;
+      };
+    };
+    if (json.code !== 0 || !json.data?.video_list?.length) return null;
+
+    const valid = json.data.video_list.filter(v => v.video_info?.url && v.video_info?.success !== false);
+    if (!valid.length) return null;
+
+    const q = qualityOverride ?? this.runtimeConfig?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
+    const prefOrder =
+      q === 'M3U8_AUTO_1080'
+        ? ['high', 'super', 'normal', 'low']
+        : q === 'M3U8_AUTO_720'
+          ? ['normal', 'low', 'high', 'super']
+          : ['low', 'normal', 'high', 'super'];
+
+    let picked = valid[0];
+    for (const r of prefOrder) {
+      const hit = valid.find(v => v.resolution === r);
+      if (hit) {
+        picked = hit;
+        break;
+      }
+    }
+
+    const m3u8Url = picked.video_info!.url!;
+    const plRes = await fetch(m3u8Url, {
+      headers: {
+        'User-Agent': browserAgent,
+        Referer: this.referer,
+        Cookie: this.currentCookie(),
+      },
+      signal: AbortSignal.timeout(12_000),
+    });
+    const text = await plRes.text();
+    if (!plRes.ok || !text.trimStart().startsWith('#EXTM3U')) return null;
+
+    return {
+      playlist: text,
+      baseUrl: m3u8Url,
+      referer: this.referer,
+      cookie: this.currentCookie(),
+    };
+  }
+
+  async resolveM3u8(source: SourceConfig, file: RemoteFile, qualityOverride?: BaiduM3u8Quality): Promise<M3u8Playlist> {
+    if (!this.currentCookie()) {
+      throw new ApiError(401, '尚未配置站端夸克网盘 Cookie，请在管理后台扫码登录夸克网盘');
+    }
+    // 1. Try direct own-drive play first (instant if share belongs to logged-in Quark account)
+    const direct = await this.requestPlayM3u8(file.id, qualityOverride).catch(() => null);
+    if (direct) {
+      this.runtimeConfig?.clearAuthError();
+      return direct;
+    }
+    // 2. Auto-save single video pointer to hidden temp folder & request multi-resolution M3U8
+    const ownFid = await this.ensureOwnDriveFid(source, file);
+    const saved = await this.requestPlayM3u8(ownFid, qualityOverride);
+    if (saved) {
+      this.runtimeConfig?.clearAuthError();
+      return saved;
+    }
+    throw new ApiError(502, '夸克网盘暂未返回该视频的 M3U8 转码流');
+  }
+
+  async resolveStreamUrl(source: SourceConfig, file: RemoteFile): Promise<StreamTarget> {
+    try {
+      return await super.resolveStreamUrl(source, file);
+    } catch (err) {
+      if (!this.currentCookie()) throw err;
+      // Fallback for third-party Quark shares & PDF handouts: save to temp folder and fetch signed download_url
+      const ownFid = await this.ensureOwnDriveFid(source, file);
+      const dlRes = await fetch(`${QUARK_PC_API}/1/clouddrive/file/download?pr=ucpro&fr=pc`, {
+        method: 'POST',
+        headers: this.quarkHeaders(),
+        body: JSON.stringify({ fids: [ownFid] }),
+        signal: AbortSignal.timeout(12_000),
+      });
+      const dlJson = (await dlRes.json().catch(() => ({}))) as {
+        data?: Array<{ download_url?: string }>;
+      };
+      const dlUrl = dlJson.data?.[0]?.download_url;
+      if (!dlUrl) throw err;
+      return { url: dlUrl, referer: this.referer, cookie: this.currentCookie() };
+    }
+  }
 }
 
 export class UCShareAdapter extends CloudDriveAdapter {
@@ -111,3 +398,4 @@ export class UCShareAdapter extends CloudDriveAdapter {
   protected readonly client = 'UCBrowser';
   protected readonly referer = 'https://drive.uc.cn/';
 }
+

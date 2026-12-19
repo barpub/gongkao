@@ -113,6 +113,12 @@ export const AdminPage: React.FC = () => {
   const [qrStatusText, setQrStatusText] = useState<string>('');
   const [qrLoading, setQrLoading] = useState(false);
 
+  // Quark QR login state
+  const [quarkQrSign, setQuarkQrSign] = useState<string | null>(null);
+  const [quarkQrImage, setQuarkQrImage] = useState<string | null>(null);
+  const [quarkQrStatusText, setQuarkQrStatusText] = useState<string>('');
+  const [quarkQrLoading, setQuarkQrLoading] = useState(false);
+
   // Provider one-click mount form inputs
   const [mountPathInput, setMountPathInput] = useState('/kaogong/baidu/10faKFxAMIGbGmkZ6-PiHsg');
   const [mountRootFolder, setMountRootFolder] = useState('/');
@@ -537,6 +543,51 @@ export const AdminPage: React.FC = () => {
     }, 3000);
     return () => window.clearInterval(timer);
   }, [wholeCal?.running]);
+
+  // Quark QR polling effect
+  useEffect(() => {
+    if (!quarkQrSign) return;
+    let cancelled = false;
+    const poll = async () => {
+      try {
+        const res = await api.pollQuarkQrLogin(quarkQrSign);
+        if (cancelled) return;
+        setQuarkQrStatusText(res.message);
+        if (res.status === 'confirmed') {
+          setQuarkQrSign(null);
+          setQuarkQrImage(null);
+          if (res.config) setCloudCfg(res.config);
+          showToast(res.message);
+          await loadAll();
+        } else if (res.status === 'expired') {
+          setQuarkQrSign(null);
+        }
+      } catch (err) {
+        if (!cancelled) setQuarkQrStatusText((err as Error).message);
+      }
+    };
+    const timer = window.setInterval(() => void poll(), 2000);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [quarkQrSign, loadAll, showToast]);
+
+  const handleStartQuarkQr = async () => {
+    setQuarkQrLoading(true);
+    setQuarkQrStatusText('正在生成夸克官方登录二维码...');
+    try {
+      const res = await api.startQuarkQrLogin();
+      setQuarkQrSign(res.sign);
+      setQuarkQrImage(res.qrImageDataUrl);
+      setQuarkQrStatusText('请打开手机「夸克 APP」扫一扫确认登录（免手工抓包 Cookie）');
+    } catch (e) {
+      setQuarkQrStatusText((e as Error).message);
+      showToast((e as Error).message);
+    } finally {
+      setQuarkQrLoading(false);
+    }
+  };
 
   // Baidu QR polling effect
   useEffect(() => {
@@ -2503,8 +2554,131 @@ export const AdminPage: React.FC = () => {
               </div>
             )}
 
-            {/* 夸克 / UC 网盘：融合一键配置（同时写入站端热配置 + 自动挂载内置 OpenList） */}
-            {(selectedCloud === 'quark' || selectedCloud === 'uc') && (
+            {/* 夸克网盘：手机夸克 APP 扫码一键登录 + 手动 Cookie 兜底 */}
+            {selectedCloud === 'quark' && (
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                {/* 左：夸克 APP 扫码一键登录 */}
+                <div className="rounded-xl border border-[#00AEEC]/40 bg-[#00AEEC]/5 p-4 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-bold text-sm text-[#18191C] inline-flex items-center gap-1.5">
+                      <QrCode className="w-4 h-4 text-[#00AEEC]" />
+                      手机夸克 APP 扫码一键登录（推荐）
+                    </div>
+                    {(() => {
+                      const qStatus = cloudCfg?.providers.find((p) => p.provider === 'quark');
+                      return (
+                        <span
+                          className={`px-2 py-0.5 rounded-full font-semibold ${
+                            qStatus?.configured ? 'bg-emerald-50 text-emerald-600' : 'bg-white text-[#61666D] border border-[#E3E5E7]'
+                          }`}
+                        >
+                          {qStatus?.configured ? `已登录 (${qStatus.preview || '已挂载'})` : '未登录'}
+                        </span>
+                      );
+                    })()}
+                  </div>
+                  <p className="text-[11px] text-[#61666D] leading-relaxed">
+                    无需手工抓包 Cookie！点击下方按钮生成夸克官方登录二维码，手机打开「夸克 APP」扫一扫确认后，系统自动保存凭证、挂载内置 OpenList，并为全部夸克课程开启<strong>站内低码率 M3U8 流畅播放（支持弱网自动降画质）</strong>与自动讲义校准。
+                  </p>
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      disabled={quarkQrLoading}
+                      onClick={() => void handleStartQuarkQr()}
+                      className="px-4 py-2 rounded-xl bg-[#00AEEC] hover:opacity-90 disabled:opacity-50 text-white font-bold inline-flex items-center gap-1.5"
+                    >
+                      <QrCode className="w-4 h-4" />
+                      {quarkQrLoading ? '生成中...' : quarkQrImage ? '刷新夸克二维码' : '生成夸克扫码登录二维码'}
+                    </button>
+                    {quarkQrImage && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setQuarkQrSign(null);
+                          setQuarkQrImage(null);
+                          setQuarkQrStatusText('');
+                        }}
+                        className="px-3 py-2 rounded-xl border border-[#E3E5E7] bg-white text-[#61666D] hover:text-[#18191C]"
+                      >
+                        取消扫码
+                      </button>
+                    )}
+                  </div>
+
+                  {quarkQrImage && (
+                    <div className="flex items-center gap-4 pt-2">
+                      <img
+                        src={quarkQrImage}
+                        alt="夸克网盘登录二维码"
+                        className="w-36 h-36 rounded-xl border border-[#E3E5E7] bg-white p-1.5 shadow-xs"
+                      />
+                      <div className="space-y-1.5 text-[#18191C]">
+                        <div className="font-semibold text-[#00AEEC]">{quarkQrStatusText || '等待扫码...'}</div>
+                        <div className="text-[11px] text-[#61666D]">
+                          打开手机「夸克 APP」→ 点击右上角扫一扫 → 确认登录后自动配置并热生效。
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                  {!quarkQrImage && quarkQrStatusText && (
+                    <div className="text-[11px] text-[#00AEEC] font-medium">{quarkQrStatusText}</div>
+                  )}
+                </div>
+
+                {/* 右：手动粘贴夸克 Cookie 备用 */}
+                <form
+                  onSubmit={(e) => void handleOneClickMountProvider(e, true)}
+                  className="rounded-xl border border-[#E3E5E7] bg-[#F6F7F8]/60 p-4 space-y-3"
+                >
+                  <div className="font-bold text-sm text-[#18191C]">手动粘贴夸克 Cookie（扫码不便时备用）</div>
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    <div className="space-y-1">
+                      <label className="font-semibold text-[#18191C]">内置挂载路径</label>
+                      <input
+                        type="text"
+                        value={provMountPath}
+                        onChange={(e) => setProvMountPath(e.target.value)}
+                        placeholder="/kaogong/quark/default"
+                        className="w-full rounded-lg bg-white border border-[#E3E5E7] px-3 py-2 font-mono outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <label className="font-semibold text-[#18191C]">网盘根目录 ID（默认 0）</label>
+                      <input
+                        type="text"
+                        value={provRootFolder}
+                        onChange={(e) => setProvRootFolder(e.target.value)}
+                        placeholder="0"
+                        className="w-full rounded-lg bg-white border border-[#E3E5E7] px-3 py-2 font-mono outline-none"
+                      />
+                    </div>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="font-semibold text-[#18191C]">夸克网盘 Cookie</label>
+                    <textarea
+                      rows={3}
+                      value={provCookieInput}
+                      onChange={(e) => setProvCookieInput(e.target.value)}
+                      required
+                      placeholder="粘贴 pan.quark.cn 网页版登录 Cookie（含 __pus / __puus）"
+                      className="w-full rounded-lg bg-white border border-[#E3E5E7] focus:border-[#00AEEC] p-2.5 font-mono outline-none"
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    disabled={olBusy}
+                    className="px-4 py-2 rounded-xl bg-[#00AEEC] hover:opacity-90 disabled:opacity-50 text-white font-bold inline-flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="w-4 h-4" />
+                    保存 Cookie 并一键融合挂载
+                  </button>
+                </form>
+              </div>
+            )}
+
+            {/* UC 网盘：融合一键配置（同时写入站端热配置 + 自动挂载内置 OpenList） */}
+            {selectedCloud === 'uc' && (
               <form onSubmit={(e) => void handleOneClickMountProvider(e, true)} className="space-y-3">
                 <p className="text-[#61666D]">
                   粘贴一次 <strong>{CLOUD_PROVIDER_META[selectedCloud].label}</strong> 网页版 Cookie，点击下方按钮即可<strong>同时完成站端分享解析 + 内置引擎自动挂载</strong>，并自动切换为主用网盘。
