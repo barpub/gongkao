@@ -565,9 +565,35 @@ export class StreamProxy {
       };
     }
 
-    // Mode 2: Baidu M3U8 / OpenList smart playback (ultra-low server load!)
+    // Mode 2: Baidu & Quark M3U8 / OpenList smart playback (ultra-low server load!)
     if (!demo && preferredMode === 'baidu_m3u8') {
-      // 2a. Prefer OpenList 302 / CDN direct URL when OpenList is configured (OAuth auto-refresh, 0 server bandwidth).
+      // 2a. Baidu & Quark official M3U8 playlist (low-bitrate HLS + adaptive quality switching, zero local disk).
+      if (canM3u8) {
+        try {
+          await this.fetchM3u8(entry, file);
+          return {
+            mode: 'hls_m3u8',
+            streamUrl: hlsPath,
+            fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
+            shareDeepUrl,
+            extractCode: source.extractCode,
+            provider: source.provider,
+            shareUrl: source.shareUrl,
+            resolvedAt: new Date().toISOString(),
+            expiresInSec: m3u8Lifetime,
+            remoteFileName: file.name,
+            note:
+              source.provider === 'quark'
+                ? '夸克 M3U8 低码率流畅播放（支持弱网自动降画质，不占用服务器本地硬盘）。'
+                : '百度 M3U8 流畅播放（HLS 站内无缝解码，不占用服务器本地硬盘）。',
+          };
+        } catch (err) {
+          console.warn(`[stream] ${source.provider} M3U8 fallback for ${source.id}/${file.id}:`, (err as Error)?.message || err);
+          // Gracefully degrade below to OpenList / native MP4 proxy stream.
+        }
+      }
+
+      // 2b. OpenList 302 / CDN direct URL or native proxy stream (never expose cookie-gated URLs as direct_url).
       if (openlistEnabled) {
         try {
           const target = await this.link(entry, file);
@@ -586,7 +612,7 @@ export class StreamProxy {
               note: 'OpenList M3U8 流畅播放（自动续期 OAuth · 分片直连网盘 CDN）。',
             };
           }
-          if (this.adapters.openlist?.use302Direct) {
+          if (this.adapters.openlist?.use302Direct && !target.cookie) {
             return {
               mode: 'direct_url',
               streamUrl: target.url,
@@ -611,36 +637,10 @@ export class StreamProxy {
             resolvedAt: new Date().toISOString(),
             expiresInSec: linkLifetime,
             remoteFileName: file.name,
-            note: 'OpenList 自动续期流式播放（不占用本地硬盘）。',
+            note: '网盘原生流式播放（支持进度拖动，不占用本地硬盘）。',
           };
         } catch {
-          // Fall through to Baidu M3U8 or graceful share_redirect degradation.
-        }
-      }
-
-      // 2b. Baidu & Quark official M3U8 playlist (low-bitrate HLS + adaptive quality switching, zero local disk).
-      if (canM3u8) {
-        try {
-          await this.fetchM3u8(entry, file);
-          return {
-            mode: 'hls_m3u8',
-            streamUrl: hlsPath,
-            fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
-            shareDeepUrl,
-            extractCode: source.extractCode,
-            provider: source.provider,
-            shareUrl: source.shareUrl,
-            resolvedAt: new Date().toISOString(),
-            expiresInSec: m3u8Lifetime,
-            remoteFileName: file.name,
-            note:
-              source.provider === 'quark'
-                ? '夸克 M3U8 低码率流畅播放（支持弱网自动降画质，不占用服务器本地硬盘）。'
-                : '百度 M3U8 流畅播放（HLS 站内无缝解码，不占用服务器本地硬盘）。',
-          };
-        } catch (err) {
-          console.warn(`[stream] ${source.provider} M3U8 fallback for ${source.id}/${file.id}:`, (err as Error)?.message || err);
-          // Gracefully degrade below so learners never hit a broken black screen when Cookie expires.
+          // Fall through to native adapter stream or graceful share_redirect degradation.
         }
       }
 
