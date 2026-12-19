@@ -140,44 +140,43 @@ async function fetchHandoutBytes(
       }
   }
 
-  // Channel 2: Baidu PCS direct download using auto-exchanged netdisk cookie (no OpenList mount required!)
+  // Channel 2: Baidu official /api/filemetas signed dlink + User-Agent: pan.baidu.com (avoids hitcode:104 403 on larger PDFs)
   if (source.provider === 'baidu' && cloudConfig?.baiduCookie) {
     try {
       const cookie = await getBaiduNetdiskCookie(cloudConfig.baiduCookie);
       if (file.fullPath) {
+        // 2a. Web /api/filemetas signed dlink (most reliable across all file sizes)
+        const metaUrl = `https://pan.baidu.com/api/filemetas?dlink=1&target=${encodeURIComponent(JSON.stringify([file.fullPath]))}&web=1&app_id=250528&clienttype=0`;
+        const metaRes = await fetch(metaUrl, {
+          headers: { 'user-agent': browserAgent, Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+          signal: AbortSignal.timeout(12_000),
+        });
+        const metaJson = (await metaRes.json().catch(() => ({}))) as { errno?: number; info?: Array<{ dlink?: string }> };
+        const dlink = metaJson.info?.[0]?.dlink;
+        if (dlink) {
+          const res = await fetch(dlink, {
+            headers: { 'user-agent': 'pan.baidu.com', Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+            signal: AbortSignal.timeout(30_000),
+          });
+          if (res.ok) {
+            const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
+            if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
+          } else {
+            errors.push(`Baidu dlink HTTP ${res.status}`);
+          }
+        }
+
+        // 2b. Direct PCS download with pan.baidu.com UA fallback
         const dlUrl = `https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=${encodeURIComponent(file.fullPath)}`;
         const res = await fetch(dlUrl, {
-          headers: {
-            'user-agent': 'netdisk;P2SP;3.0.10.22',
-            Cookie: cookie,
-          },
-          signal: AbortSignal.timeout(25_000),
+          headers: { 'user-agent': 'pan.baidu.com', Cookie: cookie },
+          signal: AbortSignal.timeout(30_000),
         });
         if (res.ok) {
           const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
           if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
         } else {
           errors.push(`Baidu PCS HTTP ${res.status}`);
-        }
-      }
-      // Fallback 2b: Baidu xpan multimedia filemetas by fs_id
-      if (/^\d+$/.test(file.id)) {
-        const metaUrl = `https://pan.baidu.com/rest/2.0/xpan/multimedia?method=filemetas&fsids=${encodeURIComponent(`[${file.id}]`)}&dlink=1&app_id=250528`;
-        const metaRes = await fetch(metaUrl, {
-          headers: { 'user-agent': browserAgent, Cookie: cookie },
-          signal: AbortSignal.timeout(12_000),
-        });
-        const metaJson = (await metaRes.json().catch(() => ({}))) as { list?: Array<{ dlink?: string }> };
-        const dlink = metaJson.list?.[0]?.dlink;
-        if (dlink) {
-          const res = await fetch(dlink, {
-            headers: { 'user-agent': 'netdisk;P2SP;3.0.10.22', Cookie: cookie },
-            signal: AbortSignal.timeout(25_000),
-          });
-          if (res.ok) {
-            const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
-            if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
-          }
         }
       }
     } catch (err) {

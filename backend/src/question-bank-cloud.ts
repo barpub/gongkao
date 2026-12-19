@@ -275,10 +275,25 @@ export async function loadQuestionBankFromCloud(
     if (!cloudConfig?.baiduCookie) throw new ApiError(401, '缺少百度网盘凭证，无法读取云端题库文件');
     const cookie = await getBaiduNetdiskCookie(cloudConfig.baiduCookie);
     const dlUrl = `https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=${encodeURIComponent(ref.remotePath)}`;
-    const fileRes = await fetch(dlUrl, {
-      headers: { 'user-agent': 'netdisk;P2SP;3.0.10.22', Cookie: cookie },
+    let fileRes = await fetch(dlUrl, {
+      headers: { 'user-agent': 'pan.baidu.com', Cookie: cookie },
       signal: AbortSignal.timeout(15_000),
     });
+    if (!fileRes.ok) {
+      const metaUrl = `https://pan.baidu.com/api/filemetas?dlink=1&target=${encodeURIComponent(JSON.stringify([ref.remotePath]))}&web=1&app_id=250528&clienttype=0`;
+      const metaRes = await fetch(metaUrl, {
+        headers: { 'user-agent': 'Mozilla/5.0', Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+        signal: AbortSignal.timeout(10_000),
+      });
+      const metaJson = (await metaRes.json().catch(() => ({}))) as { info?: Array<{ dlink?: string }> };
+      const dlink = metaJson.info?.[0]?.dlink;
+      if (dlink) {
+        fileRes = await fetch(dlink, {
+          headers: { 'user-agent': 'pan.baidu.com', Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+          signal: AbortSignal.timeout(15_000),
+        });
+      }
+    }
     if (!fileRes.ok) throw new ApiError(502, `从百度网盘读取题库文件失败 (HTTP ${fileRes.status})`);
     rawText = await fileRes.text();
   } else {
