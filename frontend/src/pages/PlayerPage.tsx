@@ -73,6 +73,7 @@ export const PlayerPage: React.FC = () => {
   const [selectedHandoutDrive, setSelectedHandoutDrive] = useState<CloudProvider | 'local'>('quark');
   const [savedDrivesByEp, setSavedDrivesByEp] = useState<Record<string, string[]>>({});
   const [barDriveMenuOpen, setBarDriveMenuOpen] = useState(false);
+  const [questionPickerOpen, setQuestionPickerOpen] = useState(false);
   const [nearbyHandoutsOpen, setNearbyHandoutsOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackDefaultCat, setFeedbackDefaultCat] = useState<FeedbackCategory>('wrong_answer');
@@ -1376,22 +1377,114 @@ export const PlayerPage: React.FC = () => {
                 </div>
 
                 <div className="flex items-center justify-between gap-2 text-xs text-white/90 pt-0.5">
-                  <div className="flex items-center gap-2 sm:gap-3">
+                  <div className="flex items-center gap-1.5 sm:gap-2.5">
                     <button onClick={togglePlay} className="hover:text-[#FB7299] p-1">
                       {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
                     </button>
-                    <button
-                      onClick={() => jumpQuestion(-1)}
-                      className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-white/20"
-                    >
-                      上一题
-                    </button>
-                    <button
-                      onClick={() => jumpQuestion(1)}
-                      className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white/10 hover:bg-white/20"
-                    >
-                      下一题
-                    </button>
+
+                    {/* 上一题 | 当前题号下拉选听 | 下一题 */}
+                    <div className="inline-flex items-center gap-1 relative">
+                      <button
+                        onClick={() => {
+                          setQuestionPickerOpen(false);
+                          jumpQuestion(-1);
+                        }}
+                        disabled={questions.length === 0}
+                        className="inline-flex items-center px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 transition-colors"
+                      >
+                        上一题
+                      </button>
+
+                      <div className="relative">
+                        <button
+                          type="button"
+                          disabled={questions.length === 0}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setQuestionPickerOpen((v) => !v);
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded bg-[#FB7299]/25 hover:bg-[#FB7299]/40 border border-[#FB7299]/45 text-white font-semibold tabular-nums disabled:opacity-40 transition-colors"
+                          title="点击展开题目列表，快速选择要听的题目序号"
+                        >
+                          <span>
+                            {questions.length > 0
+                              ? `第 ${currentQuestion?.id ?? 1} / ${questions.length} 题`
+                              : '第 0 题'}
+                          </span>
+                          <span className="text-[10px] opacity-85">{questionPickerOpen ? '▴' : '▾'}</span>
+                        </button>
+
+                        {questionPickerOpen && questions.length > 0 && (
+                          <div
+                            onClick={(e) => e.stopPropagation()}
+                            className="absolute left-1/2 -translate-x-1/2 bottom-full mb-2 z-40 w-72 sm:w-80 rounded-xl bg-[#141822]/95 backdrop-blur-md border border-white/15 shadow-2xl overflow-hidden text-left"
+                          >
+                            <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between text-[11px] text-slate-300">
+                              <span className="font-semibold text-white">选择要听的题目序号（共 {questions.length} 题）</span>
+                              <button
+                                type="button"
+                                onClick={() => setQuestionPickerOpen(false)}
+                                className="text-slate-400 hover:text-white"
+                              >
+                                关闭
+                              </button>
+                            </div>
+                            <div className="max-h-56 overflow-y-auto p-1.5 space-y-0.5">
+                              {questions.map((q) => {
+                                const active = q.id === currentQuestion?.id;
+                                return (
+                                  <button
+                                    key={q.id}
+                                    type="button"
+                                    onClick={() => {
+                                      setQuestionPickerOpen(false);
+                                      setRightTab('current');
+                                      seekTo(q.startSec + 1);
+                                      showToast(`已跳转到第 ${q.id} 题（${formatTime(q.startSec)}）`);
+                                    }}
+                                    className={`w-full text-left px-2.5 py-2 rounded-lg flex items-center gap-2 transition-colors ${
+                                      active
+                                        ? 'bg-[#FB7299] text-white font-semibold'
+                                        : 'text-slate-200 hover:bg-white/10'
+                                    }`}
+                                  >
+                                    <span
+                                      className={`px-1.5 py-0.5 rounded text-[11px] font-mono shrink-0 ${
+                                        active ? 'bg-white/25 text-white' : 'bg-white/10 text-[#7ADFFF]'
+                                      }`}
+                                    >
+                                      第{q.id}题
+                                    </span>
+                                    <span className="truncate flex-1 text-[11px]">
+                                      {q.stem.replace(/\s+/g, ' ')}
+                                    </span>
+                                    <span
+                                      className={`font-mono text-[10px] shrink-0 ${
+                                        active ? 'text-white/90' : 'text-slate-400'
+                                      }`}
+                                    >
+                                      {formatTime(q.startSec)}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+
+                      <button
+                        onClick={() => {
+                          setQuestionPickerOpen(false);
+                          jumpQuestion(1);
+                        }}
+                        disabled={questions.length === 0}
+                        className="inline-flex items-center px-2 py-0.5 rounded bg-white/10 hover:bg-white/20 disabled:opacity-40 transition-colors"
+                      >
+                        下一题
+                      </button>
+                    </div>
+
                     <span className="font-mono tabular-nums">
                       {formatTime(currentTime)} / {formatTime(totalDuration)}
                     </span>
