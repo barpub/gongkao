@@ -17,12 +17,22 @@ import type { StreamInfo } from './types.js';
 
 const maxRedirects = 4;
 const linkLifetime = 60;
-const m3u8Lifetime = 90;
+const m3u8Lifetime = 300;
 const segTokenTtlMs = 15 * 60_000;
 const maxConcurrentStreamsPerIp = 6;
 const streamRateWindowMs = 60_000;
-const maxStreamRequestsPerMin = 300;
+const maxStreamRequestsPerMin = 600;
+const segCacheMaxBytes = 24 * 1024 * 1024; // 24 MB RAM LRU across active HLS streams (zero disk)
+const segCacheTtlMs = 120_000;
+const segPrefetchAhead = 8;
+const segMaxPrefetchConcurrent = 6;
+const segMaxSingleBytes = 6 * 1024 * 1024;
+const dnsCacheTtlMs = 60_000;
 const deny = () => new ApiError(403, '禁止访问未授权的播放地址');
+
+const hlsHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 24, maxFreeSockets: 12 });
+const hlsHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 24, maxFreeSockets: 12 });
+const dnsCache = new Map<string, { address: string; family: number; expiresAt: number }>();
 
 function fileVersion(entry: CatalogEntry, file: RemoteFile) {
   return sha256(`${entry.source.provider}|${entry.source.shareUrl}|${file.id}|${file.size}|${file.modifiedAt}`).slice(0, 16);
@@ -48,23 +58,41 @@ function publicIp(address: string) {
   return ip.kind() === 'ipv4' || ip.match(ipaddr.IPv6.parse('2000::'), 3);
 }
 
-async function resolvePublic(hostname: string) {
+async function resolvePublic(hostname: string, useCache = false) {
   const host = hostname.replace(/^\[|\]$/g, '');
   const family = isIP(host);
+  if (!family && useCache) {
+    const cached = dnsCache.get(host);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { address: cached.address, family: cached.family };
+    }
+  }
   const addresses = family ? [{ address: host, family }] : await dns.lookup(host, { all: true });
   // Reject mixed public/private answers too. The exact approved address is pinned below.
   if (!addresses.length || addresses.some(result => !publicIp(result.address))) throw deny();
-  return addresses.find(result => result.family === 4) ?? addresses[0];
+  const picked = addresses.find(result => result.family === 4) ?? addresses[0];
+  if (!family && useCache) {
+    if (dnsCache.size > 128) dnsCache.delete(dnsCache.keys().next().value!);
+    dnsCache.set(host, { address: picked.address, family: picked.family, expiresAt: Date.now() + dnsCacheTtlMs });
+  }
+  return picked;
 }
 
-async function upstreamRequest(url: URL, method: string, headers: http.OutgoingHttpHeaders, signal: AbortSignal) {
-  const { address, family } = await resolvePublic(url.hostname);
+async function upstreamRequest(
+  url: URL,
+  method: string,
+  headers: http.OutgoingHttpHeaders,
+  signal: AbortSignal,
+  keepAlive = false,
+) {
+  const { address, family } = await resolvePublic(url.hostname, keepAlive);
   signal.throwIfAborted();
   const transport = url.protocol === 'https:' ? https : http;
+  const agent = keepAlive ? (url.protocol === 'https:' ? hlsHttpsAgent : hlsHttpAgent) : false;
   return new Promise<IncomingMessage>((resolve, reject) => {
     // Keep the original hostname for TLS and Host, but connect only to the checked IP.
     const request = transport.request(url, {
-      method, agent: false, headers, signal, family,
+      method, agent, headers, signal, family,
       lookup: (_host, _options, callback) => callback(null, address, family),
     });
     const deadline = setTimeout(() => request.destroy(new Error('网盘连接超时')), 15_000).unref();
@@ -80,7 +108,13 @@ async function upstreamRequest(url: URL, method: string, headers: http.OutgoingH
   });
 }
 
-async function openStream(target: StreamTarget, req: Request, signal: AbortSignal, allow: Set<string>) {
+async function openStream(
+  target: StreamTarget,
+  req: { method: string; headers: { range?: string } },
+  signal: AbortSignal,
+  allow: Set<string>,
+  keepAlive = false,
+) {
   const headers: http.OutgoingHttpHeaders = {
     'user-agent': target.userAgent || browserAgent, 'accept-encoding': 'identity',
   };
@@ -89,7 +123,7 @@ async function openStream(target: StreamTarget, req: Request, signal: AbortSigna
   if (req.headers.range) headers.range = req.headers.range;
   let url = checkDestination(target.url, allow);
   for (let hop = 0; hop <= maxRedirects; hop++) {
-    const response = await upstreamRequest(url, req.method, headers, signal);
+    const response = await upstreamRequest(url, req.method, headers, signal, keepAlive);
     if (![301, 302, 303, 307, 308].includes(response.statusCode ?? 0)) return response;
     response.destroy();
     const location = response.headers.location;
@@ -197,6 +231,11 @@ export class StreamProxy {
   private readonly allow: Set<string>;
   private readonly cache = new Map<string, { expires: number; target: Promise<StreamTarget> }>();
   private readonly m3u8Cache = new Map<string, { expires: number; playlist: Promise<M3u8Playlist> }>();
+  private readonly playlistRegistry = new Map<string, { urls: string[]; referer?: string; expiresAt: number }>();
+  private readonly segBufferCache = new Map<string, { buf: Buffer; ct: string; expiresAt: number }>();
+  private readonly segInFlight = new Map<string, Promise<{ buf: Buffer; ct: string }>>();
+  private segCacheBytes = 0;
+  private activePrefetches = 0;
   private readonly segKey = randomBytes(32);
   private readonly activeStreamsByIp = new Map<string, number>();
   private readonly rateByIp = new Map<string, number[]>();
@@ -215,15 +254,23 @@ export class StreamProxy {
   clearCache() {
     this.cache.clear();
     this.m3u8Cache.clear();
+    this.playlistRegistry.clear();
+    this.segBufferCache.clear();
+    this.segCacheBytes = 0;
   }
 
-  private signSegment(url: string, referer?: string): string {
-    const payload = Buffer.from(JSON.stringify({ u: url, r: referer || '', e: Date.now() + segTokenTtlMs })).toString('base64url');
+  private signSegment(url: string, referer?: string, playlistKey?: string, index?: number): string {
+    const payloadObj: Record<string, unknown> = { u: url, r: referer || '', e: Date.now() + segTokenTtlMs };
+    if (playlistKey !== undefined && index !== undefined) {
+      payloadObj.p = playlistKey;
+      payloadObj.i = index;
+    }
+    const payload = Buffer.from(JSON.stringify(payloadObj)).toString('base64url');
     const sig = createHmac('sha256', this.segKey).update(payload).digest('base64url');
     return `${payload}.${sig}`;
   }
 
-  private verifySegment(token: string): { url: string; referer?: string } {
+  private verifySegment(token: string): { url: string; referer?: string; playlistKey?: string; index?: number } {
     const parts = token.split('.');
     if (parts.length !== 2) throw deny();
     const [payload, sig] = parts;
@@ -231,9 +278,99 @@ export class StreamProxy {
     const a = Buffer.from(sig);
     const b = Buffer.from(expected);
     if (a.length !== b.length || !timingSafeEqual(a, b)) throw deny();
-    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as { u: string; r?: string; e: number };
+    const parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')) as {
+      u: string; r?: string; e: number; p?: string; i?: number;
+    };
     if (!parsed.u || parsed.e <= Date.now()) throw new ApiError(410, '视频分片链接已过期，请刷新播放');
-    return { url: parsed.u, referer: parsed.r || undefined };
+    return { url: parsed.u, referer: parsed.r || undefined, playlistKey: parsed.p, index: parsed.i };
+  }
+
+  private putSegCache(url: string, buf: Buffer, ct: string) {
+    if (buf.length === 0 || buf.length > segMaxSingleBytes) return;
+    const existing = this.segBufferCache.get(url);
+    if (existing) {
+      this.segCacheBytes -= existing.buf.length;
+      this.segBufferCache.delete(url);
+    }
+    while (this.segCacheBytes + buf.length > segCacheMaxBytes && this.segBufferCache.size > 0) {
+      const oldestKey = this.segBufferCache.keys().next().value!;
+      const oldest = this.segBufferCache.get(oldestKey);
+      this.segBufferCache.delete(oldestKey);
+      if (oldest) this.segCacheBytes -= oldest.buf.length;
+    }
+    this.segBufferCache.set(url, { buf, ct, expiresAt: Date.now() + segCacheTtlMs });
+    this.segCacheBytes += buf.length;
+  }
+
+  private getSegCache(url: string): { buf: Buffer; ct: string } | undefined {
+    const entry = this.segBufferCache.get(url);
+    if (!entry) return undefined;
+    if (entry.expiresAt <= Date.now()) {
+      this.segBufferCache.delete(url);
+      this.segCacheBytes -= entry.buf.length;
+      return undefined;
+    }
+    return { buf: entry.buf, ct: entry.ct };
+  }
+
+  private async fetchSegmentBuffered(url: string, referer?: string): Promise<{ buf: Buffer; ct: string }> {
+    const cached = this.getSegCache(url);
+    if (cached) return cached;
+
+    const existing = this.segInFlight.get(url);
+    if (existing) return existing;
+
+    const task = (async () => {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 18_000).unref();
+      let upstream: IncomingMessage | undefined;
+      try {
+        upstream = await openStream({ url, referer }, { method: 'GET', headers: {} }, controller.signal, this.allow, true);
+        if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
+          throw new ApiError(502, '网盘分片拉取失败');
+        }
+        const rawCt = upstream.headers['content-type'] || '';
+        const ct = !rawCt || rawCt.includes('octet-stream') ? 'video/mp2t' : rawCt;
+        const chunks: Buffer[] = [];
+        let total = 0;
+        for await (const chunk of upstream) {
+          const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          total += b.length;
+          if (total > segMaxSingleBytes) throw new ApiError(502, '视频分片体积超出上限');
+          chunks.push(b);
+        }
+        const buf = Buffer.concat(chunks, total);
+        this.putSegCache(url, buf, ct);
+        return { buf, ct };
+      } finally {
+        clearTimeout(timeout);
+        upstream?.destroy();
+        this.segInFlight.delete(url);
+      }
+    })();
+
+    this.segInFlight.set(url, task);
+    return task;
+  }
+
+  private schedulePrefetch(playlistKey?: string, startIndex?: number) {
+    if (!playlistKey || startIndex === undefined) return;
+    const reg = this.playlistRegistry.get(playlistKey);
+    if (!reg || reg.expiresAt <= Date.now()) return;
+
+    for (let offset = 1; offset <= segPrefetchAhead; offset++) {
+      if (this.activePrefetches >= segMaxPrefetchConcurrent) break;
+      const idx = startIndex + offset;
+      if (idx >= reg.urls.length) break;
+      const targetUrl = reg.urls[idx];
+      if (!targetUrl || this.getSegCache(targetUrl) || this.segInFlight.has(targetUrl)) continue;
+      this.activePrefetches++;
+      void this.fetchSegmentBuffered(targetUrl, reg.referer)
+        .catch(() => {})
+        .finally(() => {
+          this.activePrefetches = Math.max(0, this.activePrefetches - 1);
+        });
+    }
   }
 
   private async fetchM3u8(entry: CatalogEntry, file: RemoteFile): Promise<M3u8Playlist> {
@@ -279,9 +416,10 @@ export class StreamProxy {
     }
   }
 
-  private rewriteM3u8(playlist: M3u8Playlist, proxySegments: boolean): string {
+  private rewriteM3u8(playlist: M3u8Playlist, proxySegments: boolean, playlistKey?: string): string {
     const lines = playlist.playlist.split(/\r?\n/);
     const out: string[] = [];
+    const segUrls: string[] = [];
     for (const raw of lines) {
       const line = raw.trim();
       if (!line) {
@@ -299,7 +437,23 @@ export class StreamProxy {
       }
       const abs = new URL(line, playlist.baseUrl).href;
       checkDestination(abs, this.allow);
-      out.push(proxySegments ? `/api/stream/hls-seg?t=${encodeURIComponent(this.signSegment(abs, playlist.referer))}` : abs);
+      const segIdx = segUrls.length;
+      segUrls.push(abs);
+      out.push(
+        proxySegments
+          ? `/api/stream/hls-seg?t=${encodeURIComponent(this.signSegment(abs, playlist.referer, playlistKey, segIdx))}`
+          : abs,
+      );
+    }
+    if (proxySegments && playlistKey && segUrls.length > 0) {
+      if (this.playlistRegistry.size >= 64) {
+        this.playlistRegistry.delete(this.playlistRegistry.keys().next().value!);
+      }
+      this.playlistRegistry.set(playlistKey, {
+        urls: segUrls,
+        referer: playlist.referer,
+        expiresAt: Date.now() + segTokenTtlMs,
+      });
     }
     return out.join('\n');
   }
@@ -582,7 +736,12 @@ export class StreamProxy {
     }
     const playlist = await this.fetchM3u8(entry, file);
     const proxySegments = req.query.proxySegments === '1';
-    const body = this.rewriteM3u8(playlist, proxySegments);
+    const playlistKey = `${entry.source.id}/${expectedV}/${file.id}`;
+    const body = this.rewriteM3u8(playlist, proxySegments, playlistKey);
+    // Warm up the first few segments in parallel immediately so playback starts without stalling!
+    if (proxySegments) {
+      this.schedulePrefetch(playlistKey, -1);
+    }
     res
       .status(200)
       .set({
@@ -597,13 +756,39 @@ export class StreamProxy {
     this.checkRate(req);
     const token = typeof req.query.t === 'string' ? req.query.t : '';
     if (!token) throw deny();
-    const { url, referer } = this.verifySegment(token);
+    const { url, referer, playlistKey, index } = this.verifySegment(token);
+
+    // Kick off parallel lookahead prefetch for the next 8 segments over keep-alive sockets!
+    this.schedulePrefetch(playlistKey, index);
+
+    // Fast path: serve from RAM prefetch buffer (or deduplicated in-flight prefetch) when no byte range requested.
+    if (!req.headers.range) {
+      try {
+        const { buf, ct } = await this.fetchSegmentBuffered(url, referer);
+        if (res.destroyed) return;
+        res
+          .status(200)
+          .set({
+            'Content-Type': ct,
+            'Content-Length': String(buf.length),
+            'Cache-Control': 'private, max-age=300',
+            'X-Accel-Buffering': 'no',
+          })
+          .send(buf);
+        return;
+      } catch (error) {
+        if (res.destroyed) return;
+        if (error instanceof ApiError) throw error;
+        throw new ApiError(502, '无法拉取网盘 HLS 分片');
+      }
+    }
+
     const controller = new AbortController();
     const abort = () => controller.abort();
     res.once('close', abort);
     let upstream: IncomingMessage | undefined;
     try {
-      upstream = await openStream({ url, referer }, req, controller.signal, this.allow);
+      upstream = await openStream({ url, referer }, req, controller.signal, this.allow, true);
       if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
         throw new ApiError(502, '网盘分片拉取失败');
       }
@@ -612,7 +797,7 @@ export class StreamProxy {
       const ct = !rawCt || rawCt.includes('octet-stream') ? 'video/mp2t' : rawCt;
       res.set({
         'Content-Type': ct,
-        'Cache-Control': 'private, max-age=60',
+        'Cache-Control': 'private, max-age=300',
         'X-Accel-Buffering': 'no',
       });
       if (upstream.headers['content-length']) {

@@ -391,7 +391,10 @@ export const PlayerPage: React.FC = () => {
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        maxBufferLength: 30,
+        maxBufferLength: 60,
+        maxMaxBufferLength: 120,
+        backBufferLength: 60,
+        maxBufferHole: 0.5,
       });
       hlsRef.current = hls;
       hls.loadSource(initialSrc);
