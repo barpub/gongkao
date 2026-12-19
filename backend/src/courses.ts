@@ -6,6 +6,7 @@ import { account } from './auth.js';
 import { pollBaiduQrLogin, startBaiduQrLogin } from './baidu-qr.js';
 import { handoutMeta } from './catalog.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
+import { serveCourseCover, serveEpisodeCover } from './cover.js';
 import type { EmbeddedOpenlist } from './embedded-openlist.js';
 import { autoCalibrateEpisodeFromHandout, WholeSiteCalibrator, type AutoCalibrateResult } from './handout-calibrator.js';
 import { locateNearbyHandouts, queryHandoutLibrary, queryPaperFiles } from './library.js';
@@ -213,6 +214,13 @@ export function courseRoutes(
     const page = Number(req.query.page) || 1;
     const pageSize = Number(req.query.pageSize) || 40;
     res.json(queryHandoutLibrary(store.data, { institution, examCategory, subject, courseId, q, page, pageSize }));
+  });
+
+  router.get('/courses/:courseId/cover', async (req, res) => {
+    await serveCourseCover(store.data, cloudConfig, req, res);
+  });
+  router.get('/courses/:courseId/episodes/:episodeId/cover', async (req, res) => {
+    await serveEpisodeCover(store.data, cloudConfig, req, res);
   });
 
   // 按视频位置寻找讲义 + 视频所在目录转存直链

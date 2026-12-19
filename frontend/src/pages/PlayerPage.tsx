@@ -1020,6 +1020,7 @@ export const PlayerPage: React.FC = () => {
                 <video
                   ref={videoRef}
                   src={isHlsMode ? undefined : effectiveVideoSrc || streamInfo!.streamUrl}
+                  poster={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover`}
                   playsInline
                   onClick={togglePlay}
                   className="w-full h-full object-contain bg-black cursor-pointer"
@@ -1060,7 +1061,12 @@ export const PlayerPage: React.FC = () => {
               ) : isShareRedirectMode ? (
                 /* 网页转链直达模式：零服务器视频带宽负载，直接跳转网盘原视频，服务器仅分发题目与选项 */
                 <div className="absolute inset-0 p-5 sm:p-7 flex flex-col justify-between bg-gradient-to-br from-[#141A29] via-[#101521] to-[#0B0F18]">
-                  <div className="flex items-center justify-between gap-2 text-xs border-b border-white/10 pb-2.5">
+                  <img
+                    src={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover`}
+                    alt=""
+                    className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none"
+                  />
+                  <div className="relative z-10 flex items-center justify-between gap-2 text-xs border-b border-white/10 pb-2.5">
                     <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 font-semibold">
                       <ExternalLink className="w-3.5 h-3.5" />
                       网页转链直达 · 零服务器视频负载
@@ -1070,7 +1076,7 @@ export const PlayerPage: React.FC = () => {
                     </span>
                   </div>
 
-                  <div className="my-auto max-w-xl mx-auto text-center space-y-3.5 py-2">
+                  <div className="relative z-10 my-auto max-w-xl mx-auto text-center space-y-3.5 py-2">
                     <div className="text-sm sm:text-lg font-bold text-white leading-snug">
                       【{activeEpisode.code}】{activeEpisode.title}
                     </div>
@@ -1111,7 +1117,7 @@ export const PlayerPage: React.FC = () => {
                     </div>
                   </div>
 
-                  <div className="text-[11px] text-slate-400 text-center mb-10 truncate">
+                  <div className="relative z-10 text-[11px] text-slate-400 text-center mb-10 truncate">
                     原视频文件：{activeEpisode.remoteFileName}
                   </div>
                 </div>
@@ -1706,31 +1712,50 @@ export const PlayerPage: React.FC = () => {
                     })
                     .map((ep) => {
                     const active = ep.id === activeEpisode.id;
+                    const epQCount = ep.questionBankRef?.questionCount || ep.questions.length;
                     return (
                       <button
                         key={ep.id}
                         onClick={() => handleSelectEpisode(ep)}
-                        className={`w-[200px] shrink-0 text-left p-2.5 rounded-lg border transition-all flex flex-col justify-between gap-2 ${
+                        className={`group w-[212px] shrink-0 text-left rounded-lg border overflow-hidden transition-all flex flex-col ${
                           active
                             ? 'bg-[#FB7299]/10 border-[#FB7299] shadow-xs'
                             : 'bg-[#F6F7F8] border-[#E3E5E7] hover:border-[#00AEEC]'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-2 text-xs">
-                          <span className={`font-mono font-bold ${active ? 'text-[#FB7299]' : 'text-[#18191C]'}`}>
+                        <div className="relative aspect-video w-full bg-[#141822] overflow-hidden">
+                          <img
+                            src={`/api/courses/${course.id}/episodes/${ep.id}/cover`}
+                            alt={ep.title}
+                            loading="lazy"
+                            decoding="async"
+                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                          />
+                          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-black/35 pointer-events-none" />
+                          <span
+                            className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[11px] font-mono font-bold ${
+                              active ? 'bg-[#FB7299] text-white' : 'bg-black/65 text-white'
+                            }`}
+                          >
                             {ep.code}
                           </span>
                           {active ? (
-                            <span className="px-1.5 py-0.5 rounded bg-[#FB7299] text-white font-semibold">播放中</span>
-                          ) : (
-                            <span className="text-emerald-600">{ep.questions.length} 题</span>
-                          )}
+                            <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-[#FB7299] text-white text-[11px] font-semibold">
+                              播放中
+                            </span>
+                          ) : epQCount > 0 ? (
+                            <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[11px] font-medium">
+                              {epQCount} 题
+                            </span>
+                          ) : null}
+                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/65 text-slate-100 text-[10px] font-mono">
+                            {ep.durationSec > 0 ? formatTime(ep.durationSec) : '云端直链'}
+                          </span>
                         </div>
-                        <div className={`text-xs leading-snug line-clamp-2 ${active ? 'text-[#FB7299] font-semibold' : 'text-[#18191C]'}`}>
-                          {ep.title}
-                        </div>
-                        <div className="text-xs font-mono text-[#61666D]">
-                          {ep.durationSec > 0 ? `时长 ${formatTime(ep.durationSec)}` : '实时云端视频'}
+                        <div className="p-2 flex-1 flex flex-col justify-between">
+                          <div className={`text-xs leading-snug line-clamp-2 ${active ? 'text-[#FB7299] font-semibold' : 'text-[#18191C]'}`}>
+                            {ep.title}
+                          </div>
                         </div>
                       </button>
                     );

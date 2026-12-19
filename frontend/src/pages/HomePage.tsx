@@ -354,7 +354,14 @@ export const HomePage: React.FC = () => {
       <section className="grid grid-cols-1 lg:grid-cols-[minmax(0,1.15fr)_minmax(0,1fr)] gap-4">
         {/* 主推大卡 */}
         <div className="relative rounded-2xl overflow-hidden border border-[#E3E5E7] bg-[#141822] text-white min-h-[250px] flex flex-col justify-between p-5 sm:p-6 shadow-xs">
-          <div className="absolute inset-0 bg-gradient-to-br from-[#FB7299]/25 via-[#141822]/85 to-[#00AEEC]/25 pointer-events-none" />
+          {heroCourse && (
+            <img
+              src={`/api/courses/${heroCourse.id}/cover`}
+              alt=""
+              className="absolute inset-0 w-full h-full object-cover opacity-30 pointer-events-none"
+            />
+          )}
+          <div className="absolute inset-0 bg-gradient-to-br from-[#141822]/90 via-[#141822]/80 to-[#00AEEC]/25 pointer-events-none" />
           <div className="relative z-10 flex items-center justify-between gap-2 text-xs">
             <span className="px-2.5 py-1 rounded-full bg-[#FB7299] text-white font-semibold">
               网盘分享直链 · 零本地占用
@@ -545,7 +552,7 @@ export const HomePage: React.FC = () => {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
             {visibleCourses.map((c) => {
               const firstEp = c.episodes[0];
-              const totalQ = c.episodes.reduce((acc, ep) => acc + ep.questions.length, 0);
+              const totalQ = c.episodes.reduce((acc, ep) => acc + (ep.questionBankRef?.questionCount || ep.questions.length), 0);
               const providerKey = c.shareSource?.provider || 'quark';
               const providerMeta = CLOUD_PROVIDER_META[providerKey];
               const examBg =
@@ -566,24 +573,33 @@ export const HomePage: React.FC = () => {
                     onClick={() => navigate(`/watch/${c.id}`)}
                     className={`relative aspect-video bg-gradient-to-br ${c.coverGradient || 'from-[#1D2B45] to-[#111827]'} text-white p-3 flex flex-col justify-between cursor-pointer overflow-hidden`}
                   >
-                    <div className="flex items-center justify-between gap-2 text-xs">
-                      <span className={`px-2 py-0.5 rounded font-semibold ${examBg}`}>{c.examCategory}</span>
-                      <span className="px-2 py-0.5 rounded bg-black/55 text-slate-100 font-medium">
+                    <img
+                      src={`/api/courses/${c.id}/cover`}
+                      alt={c.title}
+                      loading="lazy"
+                      decoding="async"
+                      className="absolute inset-0 w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                    />
+                    <div className="absolute inset-0 bg-gradient-to-t from-black/75 via-black/10 to-black/45 pointer-events-none" />
+
+                    <div className="relative z-10 flex items-center justify-between gap-2 text-xs">
+                      <span className={`px-2 py-0.5 rounded font-semibold shadow-xs ${examBg}`}>{c.examCategory}</span>
+                      <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-[2px] text-slate-100 font-medium">
                         {c.subjectLabel} · {c.module}
                       </span>
                     </div>
 
-                    <div className="my-auto text-center opacity-90 group-hover:scale-105 transition-transform">
-                      <div className="inline-flex items-center justify-center w-10 h-10 rounded-full bg-black/45 border border-white/20">
+                    <div className="relative z-10 my-auto text-center opacity-0 group-hover:opacity-100 group-hover:scale-105 transition-all duration-200">
+                      <div className="inline-flex items-center justify-center w-11 h-11 rounded-full bg-black/55 border border-white/25 backdrop-blur-xs shadow-lg">
                         <Play className="w-5 h-5 fill-current ml-0.5" />
                       </div>
                     </div>
 
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="px-2 py-0.5 rounded bg-black/55 text-slate-100">
+                    <div className="relative z-10 flex items-center justify-between text-xs">
+                      <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-[2px] text-slate-100">
                         {c.isSeries ? `系列 ${c.episodes.length} 集` : '单集'} · {totalQ} 题
                       </span>
-                      <span className="px-1.5 py-0.5 rounded bg-black/60 font-mono">
+                      <span className="px-1.5 py-0.5 rounded bg-black/65 font-mono">
                         {firstEp && firstEp.durationSec > 0 ? formatTime(firstEp.durationSec) : '云端直链'}
                       </span>
                     </div>
