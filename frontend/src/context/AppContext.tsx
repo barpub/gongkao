@@ -6,7 +6,7 @@ import {
   setUnauthorizedHandler,
   subscribeShareEvents,
 } from '../services/api';
-import type { ShareUpdatedEvent, UserProfile } from '../types';
+import type { CloudProvider, ShareUpdatedEvent, UserProfile } from '../types';
 
 type ShareListener = (ev: ShareUpdatedEvent) => void;
 type ReconnectListener = () => void;
@@ -17,6 +17,10 @@ interface AppContextValue {
   isAdmin: boolean;
   sseConnected: boolean;
   wrongCount: number;
+  configuredProviders: CloudProvider[];
+  shareProviders: CloudProvider[];
+  activeCloudProvider: CloudProvider;
+  refreshCloudProviders: () => Promise<void>;
   subscribeShareUpdates: (listener: ShareListener) => () => void;
   subscribeSseReconnect: (listener: ReconnectListener) => () => void;
   refreshWrongCount: () => Promise<void>;
@@ -45,6 +49,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [isAdmin, setIsAdmin] = useState(false);
   const [sseConnected, setSseConnected] = useState(false);
   const [wrongCount, setWrongCount] = useState(0);
+  const [configuredProviders, setConfiguredProviders] = useState<CloudProvider[]>(['baidu']);
+  const [shareProviders, setShareProviders] = useState<CloudProvider[]>(['baidu']);
+  const [activeCloudProvider, setActiveCloudProvider] = useState<CloudProvider>('baidu');
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [loginModalOpen, setLoginModalOpen] = useState(false);
 
@@ -60,6 +67,17 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const t = window.setTimeout(() => setToastMsg(null), 2800);
     return () => window.clearTimeout(t);
   }, [toastMsg]);
+
+  const refreshCloudProviders = useCallback(async () => {
+    try {
+      const res = await api.getCloudProviders();
+      if (res.configuredProviders?.length) setConfiguredProviders(res.configuredProviders);
+      if (res.shareProviders?.length) setShareProviders(res.shareProviders);
+      if (res.activeProvider) setActiveCloudProvider(res.activeProvider);
+    } catch {
+      // keep safe default ['baidu']
+    }
+  }, []);
 
   const refreshWrongCount = useCallback(async () => {
     try {
@@ -100,13 +118,15 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   useEffect(() => {
     void refreshUser();
     void refreshWrongCount();
-  }, [refreshUser, refreshWrongCount]);
+    void refreshCloudProviders();
+  }, [refreshUser, refreshWrongCount, refreshCloudProviders]);
 
   // C1 + H5 + M3: Pub-sub delivery so every share_updated event fires once without re-trigger loops.
   useEffect(() => {
     return subscribeShareEvents(
       (ev) => {
         showToast(`网盘分享已实时更新：${ev.changeSummary}`);
+        void refreshCloudProviders();
         for (const listener of shareListenersRef.current) {
           listener(ev);
         }
@@ -209,6 +229,10 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         isAdmin,
         sseConnected,
         wrongCount,
+        configuredProviders,
+        shareProviders,
+        activeCloudProvider,
+        refreshCloudProviders,
         subscribeShareUpdates,
         subscribeSseReconnect,
         refreshWrongCount,

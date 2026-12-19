@@ -7,7 +7,7 @@ import { CLOUD_PROVIDER_META, type CloudProvider, type ExamNote, type WatchHisto
 
 export const ProfilePage: React.FC = () => {
   const navigate = useNavigate();
-  const { user, isLoggedIn, openLoginModal, logout, updateUserProfile, showToast } = useApp();
+  const { user, isLoggedIn, configuredProviders, openLoginModal, logout, updateUserProfile, showToast } = useApp();
 
   const [tab, setTab] = useState<'history' | 'notes' | 'account'>('history');
   const [history, setHistory] = useState<WatchHistoryItem[]>([]);
@@ -511,7 +511,7 @@ export const ProfilePage: React.FC = () => {
                       </button>
                       <div className="my-1 border-t border-[#E3E5E7]" />
                       <div className="px-2 py-1 text-[#61666D] font-medium">转存到网盘（免授权直转）</div>
-                      {(['quark', 'baidu', 'uc', 'aliyun', '123pan'] as CloudProvider[]).map((p) => (
+                      {configuredProviders.map((p) => (
                         <button
                           key={p}
                           onClick={() => transferNotes(p)}

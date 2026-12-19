@@ -453,6 +453,45 @@ export function courseRoutes(
     res.status(201).json({ ok: true, item, message: '感谢纠错反馈！已提交给管理员核实处理' });
   });
 
+  let storagesCache: { expiresAt: number; items: Awaited<ReturnType<EmbeddedOpenlist['listStorages']>> } | null = null;
+  const currentStorages = async (bypassCache = false) => {
+    if (!embeddedOpenlist) return [];
+    const now = Date.now();
+    if (!bypassCache && storagesCache && storagesCache.expiresAt > now) {
+      return storagesCache.items;
+    }
+    const items = await embeddedOpenlist.listStorages().catch(() => []);
+    storagesCache = { expiresAt: now + 15_000, items };
+    return items;
+  };
+
+  // 公开接口：返回站点当前已配置好的可用网盘列表（绝不暴露 Cookie/Token 等任何敏感凭证）
+  router.get('/cloud-providers', async (_req, res) => {
+    const storages = await currentStorages();
+    const view = cloudConfig?.toView(storages);
+    const enabledSet = new Set(view?.enabledProviders ?? ['baidu']);
+    const configured = (view?.providers ?? [])
+      .filter(p => p.configured && enabledSet.has(p.provider))
+      .map(p => p.provider);
+    const shareProviders = Array.from(
+      new Set(
+        store.data.catalog
+          .filter(e => e.course.published !== false && e.source.liveMode === 'live_share')
+          .map(e => e.source.provider),
+      ),
+    );
+    const activeProvider = view?.activeProvider ?? configured[0] ?? shareProviders[0] ?? 'baidu';
+    const ordered = [
+      ...(configured.includes(activeProvider) ? [activeProvider] : []),
+      ...configured.filter(p => p !== activeProvider),
+    ];
+    res.json({
+      configuredProviders: ordered.length > 0 ? ordered : (shareProviders.length > 0 ? shareProviders : ['baidu']),
+      shareProviders,
+      activeProvider,
+    });
+  });
+
   router.use('/admin', (req, _res, next) => {
     assertAdmin(req, '没有课程管理权限');
     next();
@@ -516,11 +555,9 @@ export function courseRoutes(
     res.json({ ok: true });
   });
 
-  const currentStorages = async () => (embeddedOpenlist ? embeddedOpenlist.listStorages().catch(() => []) : []);
-
   router.get('/admin/cloud-config', async (_req, res) => {
     if (!cloudConfig) throw new ApiError(500, '运行时配置服务未初始化');
-    res.json({ config: cloudConfig.toView(await currentStorages()) });
+    res.json({ config: cloudConfig.toView(await currentStorages(true)) });
   });
   router.put('/admin/cloud-config', async (req, res) => {
     if (!cloudConfig) throw new ApiError(500, '运行时配置服务未初始化');

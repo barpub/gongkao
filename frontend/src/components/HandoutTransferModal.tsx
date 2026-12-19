@@ -1,23 +1,27 @@
 import React from 'react';
 import { X, ExternalLink, Download } from 'lucide-react';
+import { useApp } from '../context/AppContext';
 import { CLOUD_PROVIDER_META, type CloudProvider } from '../types';
 
 interface HandoutTransferModalProps {
   open: boolean;
   fileName: string;
+  providers?: CloudProvider[];
   onClose: () => void;
   onSelectProvider: (provider: CloudProvider | 'local') => void;
 }
 
-const DRIVE_LIST: CloudProvider[] = ['quark', 'baidu', 'uc', 'aliyun', '123pan'];
-
 export const HandoutTransferModal: React.FC<HandoutTransferModalProps> = ({
   open,
   fileName,
+  providers,
   onClose,
   onSelectProvider,
 }) => {
+  const { configuredProviders } = useApp();
   if (!open) return null;
+
+  const driveList = providers && providers.length > 0 ? providers : configuredProviders;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4">
@@ -39,7 +43,7 @@ export const HandoutTransferModal: React.FC<HandoutTransferModalProps> = ({
           </div>
 
           <div className="space-y-1.5">
-            {DRIVE_LIST.map((p) => {
+            {driveList.map((p) => {
               const meta = CLOUD_PROVIDER_META[p];
               return (
                 <button

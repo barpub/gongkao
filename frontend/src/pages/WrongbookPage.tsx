@@ -15,7 +15,7 @@ const CLOUD_UPLOAD_HOME: Record<CloudProvider, string> = {
 
 export const WrongbookPage: React.FC = () => {
   const navigate = useNavigate();
-  const { user, showToast, refreshWrongCount } = useApp();
+  const { user, configuredProviders, showToast, refreshWrongCount } = useApp();
 
   const [items, setItems] = useState<WrongQuestionItem[]>([]);
   const [stats, setStats] = useState<{ total: number; mastered: number; byModule: Record<string, number> }>({
@@ -348,8 +348,8 @@ export const WrongbookPage: React.FC = () => {
               <Download className="w-3.5 h-3.5" />
               下载空白重刷卷 (.md)
             </button>
-            <div className="grid grid-cols-2 gap-1.5">
-              {(['quark', 'baidu', 'uc', 'aliyun'] as CloudProvider[]).map((p) => (
+            <div className={`grid gap-1.5 ${configuredProviders.length > 1 ? 'grid-cols-2' : 'grid-cols-1'}`}>
+              {configuredProviders.map((p) => (
                 <button
                   key={p}
                   onClick={() => handleTransferWrongbook(p)}

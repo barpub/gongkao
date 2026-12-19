@@ -74,6 +74,15 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  // Public Cloud Providers (only configured drives, no secrets)
+  getCloudProviders() {
+    return request<{
+      configuredProviders: CloudProvider[];
+      shareProviders: CloudProvider[];
+      activeProvider: CloudProvider;
+    }>('/api/cloud-providers');
+  },
+
   // Auth & User
   getCaptcha() {
     return request<{ captchaId: string; svgDataUrl: string; expiresInSec: number }>('/api/auth/captcha');

@@ -35,7 +35,6 @@ import {
   type StreamInfo,
 } from '../types';
 
-const HANDOUT_DRIVES: (CloudProvider | 'local')[] = ['quark', 'baidu', 'uc', 'aliyun', '123pan', 'local'];
 const NOTE_TAGS: NoteTag[] = ['个人讲解', '答题思路', '高频坑点', '速记口诀'];
 
 type ConcreteQuality = 'M3U8_AUTO_360' | 'M3U8_AUTO_480' | 'M3U8_AUTO_720' | 'M3U8_AUTO_1080';
@@ -104,7 +103,16 @@ function appendQualityParam(url: string, quality: ConcreteQuality): string {
 export const PlayerPage: React.FC = () => {
   const { courseId = 'c2' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user, isAdmin, subscribeShareUpdates, subscribeSseReconnect, showToast, refreshWrongCount } = useApp();
+  const {
+    user,
+    isAdmin,
+    configuredProviders,
+    activeCloudProvider,
+    subscribeShareUpdates,
+    subscribeSseReconnect,
+    showToast,
+    refreshWrongCount,
+  } = useApp();
 
   const [course, setCourse] = useState<Course | null>(null);
   const [activeEpId, setActiveEpId] = useState<string>(() => searchParams.get('ep') || '');
@@ -134,7 +142,7 @@ export const PlayerPage: React.FC = () => {
 
   // Handout intro & transfer state
   const [handoutIntroVisible, setHandoutIntroVisible] = useState(() => !(Number(searchParams.get('t') || 0) > 0));
-  const [selectedHandoutDrive, setSelectedHandoutDrive] = useState<CloudProvider | 'local'>('quark');
+  const [selectedHandoutDrive, setSelectedHandoutDrive] = useState<CloudProvider | 'local'>(activeCloudProvider || 'baidu');
   const [savedDrivesByEp, setSavedDrivesByEp] = useState<Record<string, string[]>>({});
   const [barDriveMenuOpen, setBarDriveMenuOpen] = useState(false);
   const [questionPickerOpen, setQuestionPickerOpen] = useState(false);
@@ -237,6 +245,39 @@ export const PlayerPage: React.FC = () => {
     () => course?.episodes.find((ep) => ep.id === activeEpId) || course?.episodes[0],
     [course, activeEpId]
   );
+
+  // 仅显示已配置好的网盘（或当前课程真实归属的分享源网盘），隐藏未配置网盘
+  const availableHandoutDrives = useMemo<(CloudProvider | 'local')[]>(() => {
+    const configuredSet = new Set(configuredProviders);
+    const courseProv = course?.shareSource?.provider;
+    const linkProviders = (activeEpisode?.handoutLinks || [])
+      .filter((l): l is typeof l & { provider: CloudProvider } => Boolean(l.url) && l.provider !== 'local')
+      .map((l) => l.provider);
+    const picked: CloudProvider[] = [];
+    if (
+      courseProv &&
+      (configuredSet.has(courseProv) || linkProviders.includes(courseProv) || course?.shareSource?.liveMode === 'live_share')
+    ) {
+      picked.push(courseProv);
+    }
+    for (const p of linkProviders) {
+      if (configuredSet.has(p) && !picked.includes(p)) {
+        picked.push(p);
+      }
+    }
+    if (picked.length === 0) {
+      for (const p of configuredProviders) {
+        if (!picked.includes(p)) picked.push(p);
+      }
+    }
+    return [...picked, 'local'];
+  }, [configuredProviders, course?.shareSource?.provider, course?.shareSource?.liveMode, activeEpisode?.handoutLinks]);
+
+  useEffect(() => {
+    if (!availableHandoutDrives.includes(selectedHandoutDrive)) {
+      setSelectedHandoutDrive(availableHandoutDrives[0] || 'local');
+    }
+  }, [availableHandoutDrives, selectedHandoutDrive]);
 
   // 解析当前选集的网盘直链/透传流（不落盘）
   const fetchStreamInfo = useCallback(async (cid: string, eid: string) => {
@@ -1755,7 +1796,7 @@ export const PlayerPage: React.FC = () => {
                 {barDriveMenuOpen && (
                   <div className="absolute left-0 top-full mt-1.5 z-30 w-52 rounded-xl bg-white border border-[#E3E5E7] shadow-xl p-1.5 space-y-0.5">
                     <div className="px-2 py-1 text-[#61666D] font-medium">选择讲义转存目标：</div>
-                    {HANDOUT_DRIVES.map((d) => {
+                    {availableHandoutDrives.map((d) => {
                       const label = d === 'local' ? '直接下载本地 PDF' : CLOUD_PROVIDER_META[d].label;
                       const color = d === 'local' ? '#FB7299' : CLOUD_PROVIDER_META[d].color;
                       const done = savedDrives.includes(d);
@@ -2009,7 +2050,7 @@ export const PlayerPage: React.FC = () => {
                           </button>
                           <div className="my-1 border-t border-[#E3E5E7]" />
                           <div className="px-2 py-1 text-[#61666D] font-medium">转存到网盘（免授权）</div>
-                          {(['quark', 'baidu', 'uc', 'aliyun', '123pan'] as CloudProvider[]).map((p) => (
+                          {configuredProviders.map((p) => (
                             <button
                               key={p}
                               onClick={() => transferNotesToCloud(p)}
@@ -2809,7 +2850,7 @@ export const PlayerPage: React.FC = () => {
               <div className="space-y-1.5">
                 <div className="text-xs text-slate-400">选择转存目标网盘（免站内授权）：</div>
                 <div className="flex flex-wrap gap-1.5">
-                  {HANDOUT_DRIVES.map((d) => {
+                  {availableHandoutDrives.map((d) => {
                     const active = selectedHandoutDrive === d;
                     const done = savedDrives.includes(d);
                     const label = d === 'local' ? '本地PDF' : CLOUD_PROVIDER_META[d].label;

@@ -60,7 +60,7 @@ const YEAR_FILTERS = [
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user, subscribeShareUpdates, subscribeSseReconnect, showToast } = useApp();
+  const { user, configuredProviders, shareProviders, subscribeShareUpdates, subscribeSseReconnect, showToast } = useApp();
   const reqSeqRef = useRef(0);
 
   const initialTab = searchParams.get('tab');
@@ -84,6 +84,7 @@ export const HomePage: React.FC = () => {
     courseId: string;
     episodeId: string;
     fileName: string;
+    providers?: CloudProvider[];
   } | null>(null);
 
   useEffect(() => {
@@ -145,7 +146,11 @@ export const HomePage: React.FC = () => {
     const offReconnect = subscribeSseReconnect(() => {
       void loadData(true);
     });
-    return () => {
+    const activeDrivesText = (shareProviders.length ? shareProviders : configuredProviders)
+    .map((p) => CLOUD_PROVIDER_META[p].short)
+    .join(' / ');
+
+  return () => {
       offShare();
       offReconnect();
     };
@@ -224,6 +229,10 @@ export const HomePage: React.FC = () => {
 
   const heroCourse = visibleCourses[0] || courses[0];
 
+  const activeDrivesText = (shareProviders.length ? shareProviders : configuredProviders)
+    .map((p) => CLOUD_PROVIDER_META[p].short)
+    .join(' / ');
+
   return (
     <main className="max-w-[1460px] mx-auto px-3 sm:px-6 py-4 space-y-5">
       {/* 1. 一级考试大类分区 + 二级科目/模块自适应筛选 */}
@@ -233,7 +242,11 @@ export const HomePage: React.FC = () => {
             {EXAM_CATEGORIES.map((e) => {
               const isZoneTab = e.id === '真题区' || e.id === '讲义区';
               const isActive = activeExam === e.id;
-              return (
+              const activeDrivesText = (shareProviders.length ? shareProviders : configuredProviders)
+    .map((p) => CLOUD_PROVIDER_META[p].short)
+    .join(' / ');
+
+  return (
                 <button
                   key={e.id}
                   onClick={() => handleSelectExam(e.id)}
@@ -372,7 +385,10 @@ export const HomePage: React.FC = () => {
               网盘分享直链 · 零本地占用
             </span>
             <span className="px-2.5 py-1 rounded-full bg-white/10 text-slate-200 font-mono">
-              百度 / 夸克 / UC 分享实时同步
+              {(shareProviders.length ? shareProviders : configuredProviders)
+                .map((p) => CLOUD_PROVIDER_META[p].short)
+                .join(' / ')}{' '}
+              分享实时同步
             </span>
           </div>
 
@@ -400,6 +416,7 @@ export const HomePage: React.FC = () => {
                     courseId: heroCourse.id,
                     episodeId: heroCourse.episodes[0].id,
                     fileName: heroCourse.episodes[0].handoutFileName,
+                    providers: heroCourse.shareSource?.provider ? [heroCourse.shareSource.provider] : configuredProviders,
                   })
                 }
                 className="px-3.5 py-2 rounded-xl bg-white/12 hover:bg-white/20 text-white text-xs font-semibold border border-white/15 transition-colors"
@@ -468,7 +485,7 @@ export const HomePage: React.FC = () => {
               <div className="text-xs text-[#61666D]">右侧自动联动选项与申论独立分页材料</div>
             </div>
             <div className="flex items-center justify-between text-xs text-[#61666D]">
-              <span>百度 / 夸克直链</span>
+              <span>{activeDrivesText}直链</span>
               <span className="text-[#00AEEC] font-semibold">进入国考 →</span>
             </div>
           </div>
@@ -486,7 +503,7 @@ export const HomePage: React.FC = () => {
               <div className="text-xs text-[#61666D]">配套空白真题讲义多网盘一键转存</div>
             </div>
             <div className="flex items-center justify-between text-xs text-[#61666D]">
-              <span>夸克 / UC直链</span>
+              <span>{activeDrivesText}直链</span>
               <span className="text-[#FB7299] font-semibold">进入省考 →</span>
             </div>
           </div>
@@ -504,7 +521,7 @@ export const HomePage: React.FC = () => {
               <div className="text-xs text-[#61666D]">策略制定、实验设计、公基法律全覆盖</div>
             </div>
             <div className="flex items-center justify-between text-xs text-[#61666D]">
-              <span>UC / 百度直链</span>
+              <span>{activeDrivesText}直链</span>
               <span className="text-emerald-600 font-semibold">进入事业编 →</span>
             </div>
           </div>
@@ -573,7 +590,11 @@ export const HomePage: React.FC = () => {
                       ? 'bg-[#00AEEC]'
                       : 'bg-indigo-500';
 
-              return (
+              const activeDrivesText = (shareProviders.length ? shareProviders : configuredProviders)
+    .map((p) => CLOUD_PROVIDER_META[p].short)
+    .join(' / ');
+
+  return (
                 <article
                   key={c.id}
                   className="group rounded-xl bg-white border border-[#E3E5E7] hover:border-[#00AEEC]/70 overflow-hidden shadow-xs transition-all flex flex-col"
@@ -648,6 +669,7 @@ export const HomePage: React.FC = () => {
                                 courseId: c.id,
                                 episodeId: firstEp.id,
                                 fileName: firstEp.handoutFileName,
+                                providers: c.shareSource?.provider ? [c.shareSource.provider] : configuredProviders,
                               })
                             }
                             className="text-[#FB7299] hover:underline font-medium inline-flex items-center gap-1"
@@ -694,6 +716,7 @@ export const HomePage: React.FC = () => {
       <HandoutTransferModal
         open={Boolean(transferTarget)}
         fileName={transferTarget?.fileName || ''}
+        providers={transferTarget?.providers}
         onClose={() => setTransferTarget(null)}
         onSelectProvider={handleTransferSelect}
       />
