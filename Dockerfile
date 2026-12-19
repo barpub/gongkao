@@ -30,7 +30,6 @@ RUN cd /app/backend && npm ci --omit=dev
 COPY --from=backend-builder /app/backend/dist /app/backend/dist
 COPY backend/scripts /app/backend/scripts
 COPY --from=frontend-builder /app/frontend/dist /app/frontend/dist
-COPY backend/data/store.json /app/seed/store.json
 COPY docker-entrypoint.sh /app/docker-entrypoint.sh
 
 # 预装对应架构（amd64/arm64）的 Linux 版 OpenList 到 /app/openlist/openlist
