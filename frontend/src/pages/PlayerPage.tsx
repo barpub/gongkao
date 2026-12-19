@@ -11,6 +11,7 @@ import {
   ExternalLink,
   FileText,
   FolderSearch,
+  MessageSquareWarning,
   Pause,
   Play,
   RefreshCw,
@@ -20,6 +21,7 @@ import {
 import { api, formatTime } from '../services/api';
 import { useApp } from '../context/AppContext';
 import { NearbyHandoutsModal } from '../components/NearbyHandoutsModal';
+import { FeedbackModal } from '../components/FeedbackModal';
 import {
   CLOUD_PROVIDER_META,
   type CloudProvider,
@@ -27,6 +29,7 @@ import {
   type CourseQuestion,
   type Episode,
   type ExamNote,
+  type FeedbackCategory,
   type NoteTag,
   type StreamInfo,
 } from '../types';
@@ -71,6 +74,8 @@ export const PlayerPage: React.FC = () => {
   const [savedDrivesByEp, setSavedDrivesByEp] = useState<Record<string, string[]>>({});
   const [barDriveMenuOpen, setBarDriveMenuOpen] = useState(false);
   const [nearbyHandoutsOpen, setNearbyHandoutsOpen] = useState(false);
+  const [feedbackOpen, setFeedbackOpen] = useState(false);
+  const [feedbackDefaultCat, setFeedbackDefaultCat] = useState<FeedbackCategory>('wrong_answer');
   const [autoCalibrating, setAutoCalibrating] = useState(false);
   const [autoCalibrateMsg, setAutoCalibrateMsg] = useState<string | null>(null);
   const autoCalibrateTriedRef = useRef<Set<string>>(new Set());
@@ -2039,6 +2044,16 @@ export const PlayerPage: React.FC = () => {
                       <FolderSearch className="w-3.5 h-3.5 text-[#00AEEC]" />
                       <span>按视频位置找讲义</span>
                     </button>
+                    <button
+                      onClick={() => {
+                        setFeedbackDefaultCat('missing_questions');
+                        setFeedbackOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E3E5E7] hover:border-[#FB7299] text-[#61666D] hover:text-[#FB7299] font-medium"
+                    >
+                      <MessageSquareWarning className="w-3.5 h-3.5" />
+                      <span>纠错反馈</span>
+                    </button>
                   </div>
                 </div>
 
@@ -2127,6 +2142,17 @@ export const PlayerPage: React.FC = () => {
                         className="accent-[#00AEEC]"
                       />
                     </label>
+                    <button
+                      onClick={() => {
+                        setFeedbackDefaultCat('wrong_answer');
+                        setFeedbackOpen(true);
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md border border-[#E3E5E7] text-[#61666D] hover:border-[#FB7299] hover:text-[#FB7299] transition-colors"
+                      title="发现本题答案、题干或时间点有误？点击提交纠错反馈"
+                    >
+                      <MessageSquareWarning className="w-3 h-3" />
+                      <span>纠错反馈</span>
+                    </button>
                   </div>
                 </div>
 
@@ -2410,6 +2436,18 @@ export const PlayerPage: React.FC = () => {
         courseId={course.id}
         episodeId={activeEpisode.id}
         onClose={() => setNearbyHandoutsOpen(false)}
+      />
+
+      <FeedbackModal
+        open={feedbackOpen}
+        courseId={course.id}
+        courseTitle={course.title}
+        episodeId={activeEpisode.id}
+        episodeTitle={`${activeEpisode.code} ${activeEpisode.title}`}
+        questionId={currentQuestion?.id}
+        videoTimeSec={currentTime}
+        defaultCategory={feedbackDefaultCat}
+        onClose={() => setFeedbackOpen(false)}
       />
     </main>
   );

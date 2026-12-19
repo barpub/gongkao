@@ -473,3 +473,28 @@ export interface NearbyHandoutsResponse {
   groups: NearbyHandoutGroup[];
   totalHandouts: number;
 }
+
+export type FeedbackCategory =
+  | 'wrong_answer'
+  | 'ocr_typo'
+  | 'wrong_timestamp'
+  | 'missing_questions'
+  | 'playback_other';
+
+export interface FeedbackItem {
+  id: string;
+  courseId: string;
+  courseTitle: string;
+  episodeId: string;
+  episodeTitle: string;
+  questionId?: number;
+  videoTimeSec?: number;
+  category: FeedbackCategory;
+  categoryLabel: string;
+  detail: string;
+  reporter?: string;
+  status: 'pending' | 'resolved';
+  adminNote?: string;
+  createdAt: string;
+  resolvedAt?: string;
+}

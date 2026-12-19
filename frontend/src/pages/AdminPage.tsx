@@ -37,6 +37,7 @@ import {
   type EmbeddedOpenlistStatus,
   type ExamCategory,
   type ExamPaperCollection,
+  type FeedbackItem,
   type ParseTask,
   type PlaybackMode,
   type ShareLinkGroup,
@@ -71,7 +72,7 @@ export const AdminPage: React.FC = () => {
   const navigate = useNavigate();
   const { user, refreshUser, showToast, subscribeShareUpdates, subscribeSseReconnect } = useApp();
 
-  const [tab, setTab] = useState<'analytics' | 'sources' | 'papers' | 'cloud' | 'import' | 'calibrate' | 'tasks'>('analytics');
+  const [tab, setTab] = useState<'analytics' | 'sources' | 'papers' | 'cloud' | 'import' | 'calibrate' | 'tasks' | 'feedback'>('analytics');
   const [adminLocked, setAdminLocked] = useState(false);
   const [lockReason, setLockReason] = useState('');
   const [loginPhone, setLoginPhone] = useState('garcin');
@@ -83,6 +84,10 @@ export const AdminPage: React.FC = () => {
   const [embeddedOl, setEmbeddedOl] = useState<EmbeddedOpenlistStatus | null>(null);
   const [shareGroups, setShareGroups] = useState<ShareLinkGroup[]>([]);
   const [papers, setPapers] = useState<ExamPaperCollection[]>([]);
+  const [feedbacks, setFeedbacks] = useState<FeedbackItem[]>([]);
+  const [feedbackPendingCount, setFeedbackPendingCount] = useState(0);
+  const [feedbackFilter, setFeedbackFilter] = useState<'pending' | 'resolved' | 'all'>('pending');
+  const [recalFbId, setRecalFbId] = useState<string | null>(null);
   const [paperSearchQ, setPaperSearchQ] = useState('');
   const [dailySync, setDailySync] = useState<Awaited<ReturnType<typeof api.getDailySyncStatus>>['dailySync'] | null>(null);
   const [demoCount, setDemoCount] = useState(0);
@@ -179,7 +184,7 @@ export const AdminPage: React.FC = () => {
   const loadAll = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [aRes, cRes, tRes, cfgRes, olRes, grpRes, dailyRes, papersRes] = await Promise.all([
+      const [aRes, cRes, tRes, cfgRes, olRes, grpRes, dailyRes, papersRes, fbRes] = await Promise.all([
         api.getAdminAnalytics(),
         api.listAdminCourses(),
         api.listTasks(),
@@ -188,6 +193,7 @@ export const AdminPage: React.FC = () => {
         api.listShareGroups().catch(() => null),
         api.getDailySyncStatus().catch(() => null),
         api.listAdminPapers().catch(() => null),
+        api.listAdminFeedback().catch(() => null),
       ]);
       setAdminLocked(false);
       setLockReason('');
@@ -206,6 +212,10 @@ export const AdminPage: React.FC = () => {
       }
       if (papersRes) {
         setPapers(papersRes.items);
+      }
+      if (fbRes) {
+        setFeedbacks(fbRes.items);
+        setFeedbackPendingCount(fbRes.pendingCount);
       }
       setOlUrl(cfgRes.config.openlistBaseUrl);
       setOlRoot(cfgRes.config.openlistRoot);
@@ -1007,6 +1017,23 @@ export const AdminPage: React.FC = () => {
             }`}
           >
             ⑥ 解析队列 ({tasks.length})
+          </button>
+          <button
+            onClick={() => setTab('feedback')}
+            className={`px-3.5 py-1.5 rounded-lg font-semibold inline-flex items-center gap-1.5 ${
+              tab === 'feedback' ? 'bg-[#FB7299] text-white' : 'bg-[#F1F2F3] text-[#61666D]'
+            }`}
+          >
+            <span>⑦ 纠错反馈</span>
+            {feedbackPendingCount > 0 && (
+              <span
+                className={`px-1.5 py-0.5 rounded-full text-[11px] font-bold ${
+                  tab === 'feedback' ? 'bg-white/25 text-white' : 'bg-[#FB7299] text-white'
+                }`}
+              >
+                {feedbackPendingCount}
+              </span>
+            )}
           </button>
         </div>
 
@@ -3138,6 +3165,152 @@ export const AdminPage: React.FC = () => {
               <div className="text-[#61666D]">{t.detail}</div>
             </div>
           ))}
+        </div>
+      )}
+
+      {/* Tab 7: 学员纠错反馈管理 */}
+      {tab === 'feedback' && (
+        <div className="rounded-2xl bg-white border border-[#E3E5E7] p-5 space-y-4 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-bold text-[#18191C]">学员纠错反馈列表</h2>
+              <p className="text-[#61666D] mt-0.5">
+                待处理 <strong className="text-[#FB7299]">{feedbackPendingCount}</strong> 条 · 累计 {feedbacks.length} 条；可直接定位播放页或一键重识别上传该集云端题库。
+              </p>
+            </div>
+            <div className="flex items-center gap-1.5">
+              {(
+                [
+                  ['pending', `待处理 (${feedbackPendingCount})`],
+                  ['resolved', `已处理 (${feedbacks.length - feedbackPendingCount})`],
+                  ['all', `全部 (${feedbacks.length})`],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  onClick={() => setFeedbackFilter(key)}
+                  className={`px-3 py-1 rounded-lg font-semibold ${
+                    feedbackFilter === key ? 'bg-[#FB7299] text-white' : 'bg-[#F1F2F3] text-[#61666D]'
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {(() => {
+            const visible =
+              feedbackFilter === 'all' ? feedbacks : feedbacks.filter((f) => f.status === feedbackFilter);
+            if (visible.length === 0) {
+              return <div className="py-10 text-center text-[#9499A0]">当前筛选下暂无纠错反馈。</div>;
+            }
+            return (
+              <div className="space-y-2.5">
+                {visible.map((fb) => (
+                  <div
+                    key={fb.id}
+                    className={`p-3.5 rounded-xl border space-y-2 ${
+                      fb.status === 'pending' ? 'bg-[#FFF9FB] border-[#FB7299]/30' : 'bg-[#F6F7F8] border-[#E3E5E7]'
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <span
+                          className={`px-2 py-0.5 rounded font-semibold ${
+                            fb.status === 'pending'
+                              ? 'bg-[#FB7299] text-white'
+                              : 'bg-emerald-100 text-emerald-700'
+                          }`}
+                        >
+                          {fb.status === 'pending' ? '待处理' : '已处理'}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-[#00AEEC]/15 text-[#00AEEC] font-semibold">
+                          {fb.categoryLabel}
+                        </span>
+                        <span className="font-bold text-[#18191C] truncate">{fb.courseTitle}</span>
+                        <span className="text-[#61666D] truncate">· {fb.episodeTitle}</span>
+                        {fb.questionId && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 font-semibold">
+                            第 {fb.questionId} 题
+                          </span>
+                        )}
+                      </div>
+                      <span className="text-[11px] text-[#9499A0] shrink-0">
+                        {fb.reporter ? `${fb.reporter} · ` : ''}
+                        {new Date(fb.createdAt).toLocaleString('zh-CN')}
+                      </span>
+                    </div>
+
+                    <div className="text-[#18191C] leading-relaxed bg-white rounded-lg border border-[#E3E5E7] p-2.5">
+                      {fb.detail}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        onClick={() =>
+                          navigate(
+                            `/watch/${encodeURIComponent(fb.courseId)}?ep=${encodeURIComponent(fb.episodeId)}${
+                              fb.videoTimeSec ? `&t=${fb.videoTimeSec}` : ''
+                            }`
+                          )
+                        }
+                        className="px-2.5 py-1 rounded-lg bg-white border border-[#E3E5E7] hover:border-[#00AEEC] text-[#00AEEC] font-medium"
+                      >
+                        去播放页定位
+                      </button>
+                      <button
+                        disabled={recalFbId === fb.id}
+                        onClick={async () => {
+                          setRecalFbId(fb.id);
+                          try {
+                            const r = await api.autoCalibrateEpisode(fb.courseId, fb.episodeId, { force: true });
+                            showToast(`已重新识别 ${r.parsedCount} 道题并更新云端题库 (${r.uploadStorage})`);
+                          } catch (e) {
+                            showToast((e as Error).message);
+                          } finally {
+                            setRecalFbId(null);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-700 hover:bg-emerald-600 hover:text-white font-semibold disabled:opacity-50"
+                      >
+                        {recalFbId === fb.id ? '重识别中...' : '重识别上传本集'}
+                      </button>
+                      <button
+                        onClick={async () => {
+                          try {
+                            const nextStatus = fb.status === 'pending' ? 'resolved' : 'pending';
+                            await api.updateAdminFeedback(fb.id, { status: nextStatus });
+                            showToast(nextStatus === 'resolved' ? '已标记为已处理' : '已重新打开为待处理');
+                            await loadAll();
+                          } catch (e) {
+                            showToast((e as Error).message);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-[#E3E5E7] hover:border-emerald-500 text-[#18191C] font-medium"
+                      >
+                        {fb.status === 'pending' ? '标记已处理' : '标回待处理'}
+                      </button>
+                      <button
+                        onClick={async () => {
+                          try {
+                            await api.deleteAdminFeedback(fb.id);
+                            showToast('已删除该条反馈');
+                            await loadAll();
+                          } catch (e) {
+                            showToast((e as Error).message);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-white border border-[#E3E5E7] hover:border-rose-500 text-rose-500 font-medium ml-auto"
+                      >
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          })()}
         </div>
       )}
     </main>

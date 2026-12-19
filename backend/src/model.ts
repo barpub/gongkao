@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
-  AnalyticsRecentEvent, BaiduM3u8Quality, CloudProvider, Course, ExamNote, ExamPaperCollection, HandoutLink, ParseTask, PlaybackMode, ShareSource, UserProfile, WatchHistoryItem, WrongQuestionItem,
+  AnalyticsRecentEvent, BaiduM3u8Quality, CloudProvider, Course, ExamNote, ExamPaperCollection, FeedbackItem, HandoutLink, ParseTask, PlaybackMode, ShareSource, UserProfile, WatchHistoryItem, WrongQuestionItem,
 } from './types.js';
 
 export interface CloudConfigRecord {
@@ -76,6 +76,7 @@ export interface Database {
   accounts: Account[];
   analytics?: AnalyticsStore;
   cloudConfig?: CloudConfigRecord;
+  feedbacks?: FeedbackItem[];
 }
 
 export class ApiError extends Error {

@@ -15,7 +15,7 @@ import { SmartShareImporter } from './smart-import.js';
 import type { SseHub } from './sse.js';
 import type { JsonStore } from './store.js';
 import type { StreamProxy } from './stream.js';
-import type { CloudProvider, Course, ShareLinkGroup } from './types.js';
+import type { CloudProvider, Course, FeedbackCategory, FeedbackItem, ShareLinkGroup } from './types.js';
 import {
   calibration,
   cloudConfigPatch,
@@ -347,9 +347,109 @@ export function courseRoutes(
     res.json({ paper: publicPaper(paper) });
   });
 
+  // 公开纠错反馈入口（免登录，IP 限流防刷，供学员反馈错题/识别错漏/时间点偏差）
+  const feedbackRateByIp = new Map<string, number[]>();
+  const feedbackCategoryLabels: Record<FeedbackCategory, string> = {
+    wrong_answer: '答案/解析有误',
+    ocr_typo: '题干/选项识别错漏',
+    wrong_timestamp: '题目时间点不准',
+    missing_questions: '本集缺少题目/讲义错配',
+    playback_other: '视频播放或其他问题',
+  };
+  const feedbackInputSchema = z.strictObject({
+    courseId: z.string().trim().min(1).max(120),
+    episodeId: z.string().trim().min(1).max(160),
+    questionId: z.number().int().positive().max(999).optional(),
+    videoTimeSec: z.number().min(0).max(86400).optional(),
+    category: z.enum(['wrong_answer', 'ocr_typo', 'wrong_timestamp', 'missing_questions', 'playback_other']),
+    detail: z.string().trim().max(500).optional().default(''),
+    reporter: z.string().trim().max(40).optional(),
+  });
+  const feedbackPatchSchema = z.strictObject({
+    status: z.enum(['pending', 'resolved']).optional(),
+    adminNote: z.string().trim().max(300).optional(),
+  });
+
+  router.post('/feedback', async (req, res) => {
+    const ip = req.ip || req.socket?.remoteAddress || 'unknown';
+    const now = Date.now();
+    const hits = (feedbackRateByIp.get(ip) ?? []).filter(ts => now - ts < 60_000);
+    if (hits.length >= 15) {
+      throw new ApiError(429, '提交反馈过于频繁，请 1 分钟后再试');
+    }
+    hits.push(now);
+    feedbackRateByIp.set(ip, hits);
+
+    const input = feedbackInputSchema.parse(req.body);
+    const { course, episode } = findEpisode(store.data, input.courseId, input.episodeId);
+    const categoryLabel = feedbackCategoryLabels[input.category];
+    const detail = input.detail || `${categoryLabel}${input.questionId ? `（第 ${input.questionId} 题）` : ''}`;
+    const item: FeedbackItem = {
+      id: `fb-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
+      courseId: course.id,
+      courseTitle: course.title,
+      episodeId: episode.id,
+      episodeTitle: `${episode.code} ${episode.title}`,
+      ...(input.questionId !== undefined ? { questionId: input.questionId } : {}),
+      ...(input.videoTimeSec !== undefined ? { videoTimeSec: Math.floor(input.videoTimeSec) } : {}),
+      category: input.category,
+      categoryLabel,
+      detail,
+      ...(input.reporter ? { reporter: input.reporter } : {}),
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+
+    await store.update(db => {
+      const list = db.feedbacks ?? [];
+      list.unshift(item);
+      if (list.length > 500) list.length = 500;
+      db.feedbacks = list;
+    });
+    res.status(201).json({ ok: true, item, message: '感谢纠错反馈！已提交给管理员核实处理' });
+  });
+
   router.use('/admin', (req, _res, next) => {
     assertAdmin(req, '没有课程管理权限');
     next();
+  });
+
+  // 管理员：查看、标记处理与删除学员纠错反馈
+  router.get('/admin/feedback', (req, res) => {
+    const status = queryText(req.query.status);
+    const all = store.data.feedbacks ?? [];
+    const pendingCount = all.filter(f => f.status === 'pending').length;
+    const items =
+      status === 'pending' || status === 'resolved'
+        ? all.filter(f => f.status === status)
+        : all;
+    res.json({ items, pendingCount, total: all.length });
+  });
+  router.patch('/admin/feedback/:id', async (req, res) => {
+    const patch = feedbackPatchSchema.parse(req.body);
+    const updated = await store.update(db => {
+      const list = db.feedbacks ?? [];
+      const item = list.find(f => f.id === req.params.id);
+      if (!item) throw new ApiError(404, '找不到该条反馈记录');
+      if (patch.status) {
+        item.status = patch.status;
+        if (patch.status === 'resolved') item.resolvedAt = new Date().toISOString();
+        else delete item.resolvedAt;
+      }
+      if (patch.adminNote !== undefined) item.adminNote = patch.adminNote;
+      return item;
+    });
+    res.json({ ok: true, item: updated });
+  });
+  router.delete('/admin/feedback/:id', async (req, res) => {
+    await store.update(db => {
+      const list = db.feedbacks ?? [];
+      const idx = list.findIndex(f => f.id === req.params.id);
+      if (idx < 0) throw new ApiError(404, '找不到该条反馈记录');
+      list.splice(idx, 1);
+      db.feedbacks = list;
+    });
+    res.json({ ok: true });
   });
 
   const currentStorages = async () => (embeddedOpenlist ? embeddedOpenlist.listStorages().catch(() => []) : []);

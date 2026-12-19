@@ -10,6 +10,8 @@ import type {
   EpisodeQuestionBankRef,
   ExamNote,
   ExamPaperCollection,
+  FeedbackCategory,
+  FeedbackItem,
   HandoutLibraryResponse,
   NearbyHandoutsResponse,
   NoteTag,
@@ -378,6 +380,35 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
     }).catch(() => ({ ok: false }));
+  },
+
+  // Public learner correction feedback & Admin review
+  submitFeedback(payload: {
+    courseId: string;
+    episodeId: string;
+    questionId?: number;
+    videoTimeSec?: number;
+    category: FeedbackCategory;
+    detail?: string;
+    reporter?: string;
+  }) {
+    return request<{ ok: boolean; item: FeedbackItem; message: string }>('/api/feedback', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+  listAdminFeedback(status?: 'all' | 'pending' | 'resolved') {
+    const qs = status && status !== 'all' ? `?status=${encodeURIComponent(status)}` : '';
+    return request<{ items: FeedbackItem[]; pendingCount: number; total: number }>(`/api/admin/feedback${qs}`);
+  },
+  updateAdminFeedback(id: string, payload: { status?: 'pending' | 'resolved'; adminNote?: string }) {
+    return request<{ ok: boolean; item: FeedbackItem }>(`/api/admin/feedback/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+  deleteAdminFeedback(id: string) {
+    return request<{ ok: boolean }>(`/api/admin/feedback/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
 
   // Admin: Cloud Config (OpenList + Baidu M3U8 + 5大网盘融合配置), Analytics, Live Course Control & Calibration
