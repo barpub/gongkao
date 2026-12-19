@@ -265,44 +265,72 @@ export class BaiduShareAdapter extends BaseShareAdapter {
     let lastErr = '百度网盘未返回有效 M3U8 播放列表（可能是 Cookie 已过期或触发风控）';
 
     // Strategy 1: Owner's own Baidu Pan file via /api/streaming?path=<fullPath> (works for all self-shared courses without /share/streaming errno=71).
-    if (file.fullPath && file.fullPath.startsWith('/')) {
+    // If the folder was moved in Baidu Netdisk (errno=31066/-9/2), look up the real current path by fs_id via /api/filemetas and retry!
+    {
       let netdiskCookie = await this.ensureNetdiskCookie(false);
-      let retriedAuth = false;
-      for (let i = 0; i < qualities.length; i++) {
-        const type = qualities[i];
-        const query = new URLSearchParams({
-          path: file.fullPath,
-          type,
-          isplayer: '1',
-          check_blue: '1',
-          ehps: '0',
-          adToken: '',
-          web: '1',
-          clienttype: '0',
-          app_id: '250528',
-          channel: 'chunlei',
-        });
-        const result = await this.requestM3u8Endpoint(
-          'https://pan.baidu.com/api/streaming',
-          query,
-          { Cookie: netdiskCookie, Referer: 'https://pan.baidu.com/disk/main' },
-        );
-        if (result.playlist) {
-          this.runtime?.clearAuthError();
-          return result.playlist;
+      const tryOwnerPath = async (targetPath: string): Promise<{ playlist?: M3u8Playlist; notFound?: boolean }> => {
+        let retriedAuth = false;
+        for (let i = 0; i < qualities.length; i++) {
+          const type = qualities[i];
+          const query = new URLSearchParams({
+            path: targetPath,
+            type,
+            isplayer: '1',
+            check_blue: '1',
+            ehps: '0',
+            adToken: '',
+            web: '1',
+            clienttype: '0',
+            app_id: '250528',
+            channel: 'chunlei',
+          });
+          const result = await this.requestM3u8Endpoint(
+            'https://pan.baidu.com/api/streaming',
+            query,
+            { Cookie: netdiskCookie, Referer: 'https://pan.baidu.com/disk/main' },
+          );
+          if (result.playlist) {
+            this.runtime?.clearAuthError();
+            return { playlist: result.playlist };
+          }
+          if (result.errno === -6 && !retriedAuth) {
+            retriedAuth = true;
+            netdiskCookie = await this.ensureNetdiskCookie(true);
+            i--;
+            continue;
+          }
+          if (result.errno === 31066 || result.errno === -9 || result.errno === 2) {
+            return { notFound: true };
+          }
+          if (result.errno !== undefined) {
+            lastErr = `百度 M3U8 接口返回错误 (errno=${result.errno}${result.errmsg ? `: ${result.errmsg}` : ''})`;
+          }
         }
-        if (result.errno === -6 && !retriedAuth) {
-          retriedAuth = true;
-          netdiskCookie = await this.ensureNetdiskCookie(true);
-          i--;
-          continue;
-        }
-        // 31066 / -9 means the file isn't in the logged-in user's own drive (third-party share); fall through to /share/streaming.
-        if (result.errno === 31066 || result.errno === -9 || result.errno === 2) {
-          break;
-        }
-        if (result.errno !== undefined) {
-          lastErr = `百度 M3U8 接口返回错误 (errno=${result.errno}${result.errmsg ? `: ${result.errmsg}` : ''})`;
+        return {};
+      };
+
+      let needFsidLookup = !file.fullPath || !file.fullPath.startsWith('/');
+      if (file.fullPath && file.fullPath.startsWith('/')) {
+        const res1 = await tryOwnerPath(file.fullPath);
+        if (res1.playlist) return res1.playlist;
+        if (res1.notFound) needFsidLookup = true;
+      }
+
+      if (needFsidLookup && /^\d+$/.test(file.id)) {
+        try {
+          const fsidUrl = `https://pan.baidu.com/api/filemetas?fsids=${encodeURIComponent(`[${file.id}]`)}&web=1&app_id=250528&clienttype=0`;
+          const metaRes = await fetch(fsidUrl, {
+            headers: { 'user-agent': browserAgent, Cookie: netdiskCookie, Referer: 'https://pan.baidu.com/disk/main' },
+            signal: AbortSignal.timeout(10_000),
+          });
+          const metaJson = (await metaRes.json().catch(() => ({}))) as { info?: Array<{ path?: string }> };
+          const currentPath = metaJson.info?.[0]?.path;
+          if (currentPath && currentPath.startsWith('/') && currentPath !== file.fullPath) {
+            const res2 = await tryOwnerPath(currentPath);
+            if (res2.playlist) return res2.playlist;
+          }
+        } catch {
+          // fall through to Strategy 2
         }
       }
     }

@@ -1003,8 +1003,10 @@ export class WholeSiteCalibrator {
       });
     };
 
-    const concurrency = 4;
+    const concurrency = 3;
     let cursor = 0;
+    const uploadedByFileKey = new Map<string, { ref: EpisodeQuestionBankRef; fileName: string; count: number }>();
+    const uploadLocks = new Map<string, Promise<{ ref: EpisodeQuestionBankRef; fileName: string; count: number }>>();
 
     const worker = async () => {
       while (!this.stopRequested) {
@@ -1018,11 +1020,29 @@ export class WholeSiteCalibrator {
           const fakeEntry = { source: task.source } as CatalogEntry;
           const candidates = [task.handoutFile, ...task.fallbackFiles];
           let chosenFile = task.handoutFile;
+          let reused: { ref: EpisodeQuestionBankRef; fileName: string; count: number } | undefined;
           let pages: string[] = [];
           let fullText = '';
           let lastErr: Error | undefined;
 
           for (const cand of candidates) {
+            const fKey = `${task.courseId}:${cand.id}`;
+            if (uploadedByFileKey.has(fKey)) {
+              reused = uploadedByFileKey.get(fKey);
+              chosenFile = cand;
+              lastErr = undefined;
+              break;
+            }
+            if (uploadLocks.has(fKey)) {
+              try {
+                reused = await uploadLocks.get(fKey)!;
+                chosenFile = cand;
+                lastErr = undefined;
+                break;
+              } catch {
+                // ignore failed sibling and continue
+              }
+            }
             try {
               const { buffer } = await fetchHandoutBytes(fakeEntry, cand, this.adapters!, this.cloudConfig);
               const extracted = await extractHandoutText(cand.name, buffer);
@@ -1039,53 +1059,75 @@ export class WholeSiteCalibrator {
           }
           if (lastErr) throw lastErr;
 
-          const avgDur = Math.round(
-            task.episodes.reduce((s, e) => s + e.durationSec, 0) / Math.max(1, task.episodes.length),
-          );
-          let questions: CourseQuestion[] = [];
-          let materials: ShenlunMaterialPage[] | undefined;
-          let parseMode: AutoCalibrateResult['parseMode'] = 'topic_cards';
-
-          const shenlunParsed = parseShenlunHandout(fullText, task.courseTitle, chosenFile.name, avgDur);
-          if (shenlunParsed && (task.subject === 'shenlun' || shenlunParsed.materials.length >= 2)) {
-            questions = shenlunParsed.questions;
-            materials = shenlunParsed.materials;
-            parseMode = 'shenlun_paper';
+          let ref: EpisodeQuestionBankRef;
+          let qCount = 0;
+          if (reused) {
+            ref = reused.ref;
+            qCount = reused.count;
+            chosenFile = { ...chosenFile, name: reused.fileName };
           } else {
-            const mcqs = parseMultipleChoiceQuestions(fullText, task.courseTitle, chosenFile.name, avgDur);
-            if (mcqs.length >= 2) {
-              questions = mcqs;
-              parseMode = 'xingce_mcq';
-            } else {
-              questions = parseTopicCards(pages, fullText, task.courseTitle, chosenFile.name, avgDur);
-              parseMode = 'topic_cards';
+            const fKey = `${task.courseId}:${chosenFile.id}`;
+            const uploadWork = (async () => {
+              const avgDur = Math.round(
+                task.episodes.reduce((s, e) => s + e.durationSec, 0) / Math.max(1, task.episodes.length),
+              );
+              let questions: CourseQuestion[] = [];
+              let materials: ShenlunMaterialPage[] | undefined;
+              let parseMode: AutoCalibrateResult['parseMode'] = 'topic_cards';
+
+              const shenlunParsed = parseShenlunHandout(fullText, task.courseTitle, chosenFile.name, avgDur);
+              if (shenlunParsed && (task.subject === 'shenlun' || shenlunParsed.materials.length >= 2)) {
+                questions = shenlunParsed.questions;
+                materials = shenlunParsed.materials;
+                parseMode = 'shenlun_paper';
+              } else {
+                const mcqs = parseMultipleChoiceQuestions(fullText, task.courseTitle, chosenFile.name, avgDur);
+                if (mcqs.length >= 2) {
+                  questions = mcqs;
+                  parseMode = 'xingce_mcq';
+                } else {
+                  questions = parseTopicCards(pages, fullText, task.courseTitle, chosenFile.name, avgDur);
+                  parseMode = 'topic_cards';
+                }
+              }
+
+              if (!questions.length) {
+                throw new Error('未能从讲义提取到题目或专题段落');
+              }
+
+              const now = new Date().toISOString();
+              const firstEp = task.episodes[0];
+              const cloudPayload: CloudQuestionBankFile = {
+                schema: 'kaogong-questions/v1',
+                courseId: task.courseId,
+                episodeId: `handout-${chosenFile.id}`,
+                episodeTitle: `${task.courseTitle} · ${chosenFile.name}`,
+                remoteFileId: firstEp.remoteFileId,
+                remoteFileName: firstEp.remoteFileName,
+                durationSec: avgDur,
+                sourceHandoutName: chosenFile.name,
+                parseMode,
+                generatedAt: now,
+                questions,
+                ...(materials?.length ? { materials } : {}),
+              };
+
+              const uploadedRef = await uploadQuestionBankToCloud(cloudPayload, this.adapters, this.cloudConfig);
+              if (uploadedRef.storage === 'local') {
+                throw new Error('未检测到可写云端存储（OpenList 或百度网盘）');
+              }
+              const entry = { ref: uploadedRef, fileName: chosenFile.name, count: questions.length };
+              uploadedByFileKey.set(fKey, entry);
+              return entry;
+            })();
+            uploadLocks.set(fKey, uploadWork);
+            try {
+              const done = await uploadWork;
+              ref = done.ref;
+              qCount = done.count;
+            } finally {
+              uploadLocks.delete(fKey);
             }
-          }
-
-          if (!questions.length) {
-            throw new Error('未能从讲义提取到题目或专题段落');
-          }
-
-          const now = new Date().toISOString();
-          const firstEp = task.episodes[0];
-          const cloudPayload: CloudQuestionBankFile = {
-            schema: 'kaogong-questions/v1',
-            courseId: task.courseId,
-            episodeId: `handout-${chosenFile.id}`,
-            episodeTitle: `${task.courseTitle} · ${chosenFile.name}`,
-            remoteFileId: firstEp.remoteFileId,
-            remoteFileName: firstEp.remoteFileName,
-            durationSec: avgDur,
-            sourceHandoutName: chosenFile.name,
-            parseMode,
-            generatedAt: now,
-            questions,
-            ...(materials?.length ? { materials } : {}),
-          };
-
-          const ref = await uploadQuestionBankToCloud(cloudPayload, this.adapters, this.cloudConfig);
-          if (ref.storage === 'local') {
-            throw new Error('未检测到可写云端存储（OpenList 或百度网盘）');
           }
 
           pendingBinds.push({
@@ -1097,7 +1139,7 @@ export class WholeSiteCalibrator {
           this.uniqueHandoutsSucceeded++;
           this.episodesNewlyBound += task.episodes.length;
           this.log(
-            `✅ ${task.courseTitle}：《${chosenFile.name}》→ ${questions.length} 题已上传至 ${ref.storage === 'openlist' ? 'OpenList' : '百度网盘'}，自动绑定 ${task.episodes.length} 集`,
+            `✅ ${task.courseTitle}：《${chosenFile.name}》→ ${qCount} 题已上传至 ${ref.storage === 'openlist' ? 'OpenList' : '百度网盘'}，自动绑定 ${task.episodes.length} 集`,
             true,
           );
 
@@ -1111,8 +1153,8 @@ export class WholeSiteCalibrator {
           this.uniqueHandoutsProcessed++;
         }
 
-        // Gentle pacing to respect cloud API rate limits
-        await new Promise(r => setTimeout(r, 150));
+        // Gentle pacing to respect cloud API rate limits & keep live video streaming smooth
+        await new Promise(r => setTimeout(r, 200));
       }
     };
 

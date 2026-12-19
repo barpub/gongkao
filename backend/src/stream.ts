@@ -4,6 +4,7 @@ import http, { type IncomingMessage } from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { pipeline } from 'node:stream/promises';
+import { gzipSync } from 'node:zlib';
 import ipaddr from 'ipaddr.js';
 import type { Request, Response } from 'express';
 import type { Adapters } from './adapters/index.js';
@@ -741,6 +742,23 @@ export class StreamProxy {
     // Warm up the first few segments in parallel immediately so playback starts without stalling!
     if (proxySegments) {
       this.schedulePrefetch(playlistKey, -1);
+    }
+    const raw = Buffer.from(body, 'utf8');
+    const acceptGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
+    if (acceptGzip && raw.length >= 1024) {
+      const gz = gzipSync(raw, { level: 5 });
+      res
+        .status(200)
+        .set({
+          'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
+          'Content-Encoding': 'gzip',
+          'Content-Length': String(gz.length),
+          'Vary': 'Accept-Encoding',
+          'Cache-Control': 'private, no-store',
+          'X-Accel-Buffering': 'no',
+        })
+        .send(gz);
+      return;
     }
     res
       .status(200)

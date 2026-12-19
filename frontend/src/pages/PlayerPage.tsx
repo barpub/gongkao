@@ -390,6 +390,7 @@ export const PlayerPage: React.FC = () => {
     };
 
     if (Hls.isSupported()) {
+      let networkRetryCount = 0;
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
@@ -397,11 +398,18 @@ export const PlayerPage: React.FC = () => {
         maxMaxBufferLength: 120,
         backBufferLength: 60,
         maxBufferHole: 0.5,
+        manifestLoadingTimeOut: 25000,
+        manifestLoadingMaxRetry: 4,
+        manifestLoadingRetryDelay: 1000,
+        levelLoadingTimeOut: 25000,
+        fragLoadingTimeOut: 30000,
+        fragLoadingMaxRetry: 4,
       });
       hlsRef.current = hls;
       hls.loadSource(initialSrc);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
+        networkRetryCount = 0;
         setStreamError(null);
         resumeIfWanted();
       });
@@ -422,6 +430,16 @@ export const PlayerPage: React.FC = () => {
           return;
         }
         if (!data.fatal) return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetryCount < 2) {
+          networkRetryCount += 1;
+          setIsBuffering(true);
+          window.setTimeout(() => {
+            if (hlsRef.current === hls) {
+              hls.startLoad();
+            }
+          }, 900 * networkRetryCount);
+          return;
+        }
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           hls.recoverMediaError();
           resumeIfWanted();
