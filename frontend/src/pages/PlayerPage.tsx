@@ -37,7 +37,7 @@ const NOTE_TAGS: NoteTag[] = ['个人讲解', '答题思路', '高频坑点', '�
 export const PlayerPage: React.FC = () => {
   const { courseId = 'c2' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
-  const { user, subscribeShareUpdates, subscribeSseReconnect, showToast, refreshWrongCount } = useApp();
+  const { user, isAdmin, subscribeShareUpdates, subscribeSseReconnect, showToast, refreshWrongCount } = useApp();
 
   const [course, setCourse] = useState<Course | null>(null);
   const [activeEpId, setActiveEpId] = useState<string>(() => searchParams.get('ep') || '');
@@ -228,12 +228,12 @@ export const PlayerPage: React.FC = () => {
       if (!course || !activeEpisode) return;
       const key = `${course.id}:${activeEpisode.id}`;
       if (!force && autoCalibrateTriedRef.current.has(key)) return;
-      autoCalibrateTriedRef.current.add(key);
-      setAutoCalibrating(true);
 
-      // 若该集已自动绑定云端 .kgq.json 题库且非强制重算，直接从 OpenList/网盘秒读题库
+      // 若该集已绑定云端题库且非强制重算，所有用户均可只读拉取云端题目
       if (!force && activeEpisode.questionBankRef && activeEpisode.questionBankRef.storage !== 'local') {
-        setAutoCalibrateMsg('正在从 OpenList / 网盘读取已绑定的云端题库 (.kgq.json)...');
+        autoCalibrateTriedRef.current.add(key);
+        setAutoCalibrating(true);
+        setAutoCalibrateMsg('正在加载本集配套题目...');
         try {
           const cloud = await api.getEpisodeQuestions(course.id, activeEpisode.id);
           if (cloud.questions.length > 0) {
@@ -258,10 +258,23 @@ export const PlayerPage: React.FC = () => {
             return;
           }
         } catch {
-          // 云端文件失效则自动回退到重新识别并上传
+          if (!isAdmin) {
+            setAutoCalibrateMsg(null);
+            setAutoCalibrating(false);
+            return;
+          }
         }
       }
 
+      // 仅管理员拥有触发服务器识别讲义并上传云端题库的权限
+      if (!isAdmin) {
+        setAutoCalibrateMsg(null);
+        setAutoCalibrating(false);
+        return;
+      }
+
+      autoCalibrateTriedRef.current.add(key);
+      setAutoCalibrating(true);
       setAutoCalibrateMsg('正在从 OpenList / 网盘读取讲义 → 自动识别题目 → 上传云端 .kgq.json 并自动绑定...');
       try {
         const res = await api.autoCalibrateEpisode(course.id, activeEpisode.id, {
@@ -293,20 +306,25 @@ export const PlayerPage: React.FC = () => {
         setAutoCalibrating(false);
       }
     },
-    [course, activeEpisode, mediaDuration, showToast]
+    [course, activeEpisode, isAdmin, mediaDuration, showToast]
   );
 
-  // 打开无题目选集时，自动在后台从 OpenList / 网盘读取配套讲义切分题目与时间轴
+  // 打开选集时：已有云端题库链接则所有人自动只读加载；未校准选集仅管理员自动触发识别上传
   useEffect(() => {
     if (!course || !activeEpisode) return;
     if (activeEpisode.questions.length > 0) {
       setAutoCalibrateMsg(null);
       return;
     }
+    const hasCloudRef = Boolean(activeEpisode.questionBankRef && activeEpisode.questionBankRef.storage !== 'local');
+    if (!hasCloudRef && !isAdmin) {
+      setAutoCalibrateMsg(null);
+      return;
+    }
     const key = `${course.id}:${activeEpisode.id}`;
     if (autoCalibrateTriedRef.current.has(key)) return;
     void runAutoCalibrate(false);
-  }, [course?.id, activeEpisode?.id, activeEpisode?.questions.length, runAutoCalibrate]);
+  }, [course?.id, activeEpisode?.id, activeEpisode?.questions.length, activeEpisode?.questionBankRef, isAdmin, runAutoCalibrate]);
 
   // 如果切到行测且停在材料 tab，则自动回当前题目
   useEffect(() => {
@@ -1841,15 +1859,19 @@ export const PlayerPage: React.FC = () => {
                   <strong className="text-[#18191C]">网盘目录路径：</strong>
                   <code className="font-mono">{course.shareSource?.folderPath}</code>
                 </div>
-                <div>
-                  <strong className="text-[#18191C]">目录指纹：</strong>
-                  <code className="font-mono">{course.shareSource?.fingerprint}</code>（最近同步：
-                  {course.shareSource?.lastSyncedAt}）
-                </div>
-                <div>
-                  <strong className="text-[#18191C]">存储策略：</strong>
-                  后端纯流式 Range 透传，不下载或占用本地视频空间；分享源目录变化时自动通过 SSE 实时推送更新。
-                </div>
+                {isAdmin && (
+                  <>
+                    <div>
+                      <strong className="text-[#18191C]">目录指纹：</strong>
+                      <code className="font-mono">{course.shareSource?.fingerprint}</code>（最近同步：
+                      {course.shareSource?.lastSyncedAt}）
+                    </div>
+                    <div>
+                      <strong className="text-[#18191C]">存储策略：</strong>
+                      后端纯流式 Range 透传，不下载或占用本地视频空间；分享源目录变化时自动通过 SSE 实时推送更新。
+                    </div>
+                  </>
+                )}
                 {activeEpisode.handoutFiles && activeEpisode.handoutFiles.length > 0 && (
                   <div className="pt-2 border-t border-[#E3E5E7] space-y-2">
                     <div className="font-bold text-[#18191C]">
@@ -1968,16 +1990,28 @@ export const PlayerPage: React.FC = () => {
               </button>
             </div>
 
-            {/* 面板 1：当前题目与选项（若真实网盘课程尚未录入题干，则自动从 OpenList/网盘读取讲义校准） */}
+            {/* 面板 1：当前题目与选项（无题干时展示配套讲义；仅管理员可见服务器识别上传按钮） */}
             {rightTab === 'current' && !currentQuestion && (
               <div className="p-5 space-y-4 text-xs">
                 <div className="rounded-xl bg-[#F6F7F8] border border-[#E3E5E7] p-4 space-y-2.5">
                   <div className="font-bold text-sm text-[#18191C] flex items-center justify-between gap-2">
-                    <span>{autoCalibrating ? '正在自动读取讲义并切分题目...' : '本集已同步网盘视频与配套讲义'}</span>
+                    <span>
+                      {autoCalibrating
+                        ? isAdmin
+                          ? '正在自动读取讲义并切分题目...'
+                          : '正在加载本集配套题目...'
+                        : '本集配套讲义已就绪'}
+                    </span>
                     {autoCalibrating && <RefreshCw className="w-4 h-4 animate-spin text-[#00AEEC] shrink-0" />}
                   </div>
                   <p className="text-[#61666D] leading-relaxed">
                     视频文件：<span className="font-mono text-[#18191C]">{activeEpisode.remoteFileName}</span>
+                    {!autoCalibrating && !autoCalibrateMsg && (
+                      <>
+                        <br />
+                        本集暂未录入随堂电子题卡，可直接转存下方配套讲义对照听课。
+                      </>
+                    )}
                     {autoCalibrateMsg && (
                       <>
                         <br />
@@ -1988,14 +2022,16 @@ export const PlayerPage: React.FC = () => {
                     )}
                   </p>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <button
-                      disabled={autoCalibrating}
-                      onClick={() => void runAutoCalibrate(true)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#FB7299] hover:opacity-90 disabled:opacity-50 text-white font-semibold transition-opacity"
-                    >
-                      <RefreshCw className={`w-3.5 h-3.5 ${autoCalibrating ? 'animate-spin' : ''}`} />
-                      <span>{autoCalibrating ? '正在读取讲义...' : '从 OpenList / 网盘读取讲义自动校准'}</span>
-                    </button>
+                    {isAdmin && (
+                      <button
+                        disabled={autoCalibrating}
+                        onClick={() => void runAutoCalibrate(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg bg-[#FB7299] hover:opacity-90 disabled:opacity-50 text-white font-semibold transition-opacity"
+                      >
+                        <RefreshCw className={`w-3.5 h-3.5 ${autoCalibrating ? 'animate-spin' : ''}`} />
+                        <span>{autoCalibrating ? '正在读取讲义...' : '从 OpenList / 网盘读取讲义自动校准'}</span>
+                      </button>
+                    )}
                     <button
                       onClick={() => setNearbyHandoutsOpen(true)}
                       className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-[#E3E5E7] hover:border-[#00AEEC] text-[#18191C] font-medium"
@@ -2055,7 +2091,7 @@ export const PlayerPage: React.FC = () => {
 
             {rightTab === 'current' && currentQuestion && (
               <div className="flex flex-col">
-                {activeEpisode.questionBankRef && activeEpisode.questionBankRef.storage !== 'local' && (
+                {isAdmin && activeEpisode.questionBankRef && activeEpisode.questionBankRef.storage !== 'local' && (
                   <div className="px-4 py-1.5 bg-emerald-50/80 border-b border-emerald-100 flex items-center justify-between gap-2 text-[11px] text-emerald-700">
                     <span className="truncate" title={activeEpisode.questionBankRef.remotePath}>
                       ☁️ 云端题库已绑定（

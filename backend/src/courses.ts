@@ -309,7 +309,21 @@ export function courseRoutes(
     return task;
   };
 
+  // Fail-closed admin guard: require explicit ADMIN_PHONES unless ALLOW_OPEN_ADMIN=true in local dev.
+  const admins = (env.ADMIN_PHONES || '').split(',').map(phone => phone.trim()).filter(Boolean);
+  const allowOpenAdmin = env.ALLOW_OPEN_ADMIN === 'true';
+  const assertAdmin = (req: import('express').Request, deniedMsg = '没有课程管理权限') => {
+    if (allowOpenAdmin) return;
+    if (!admins.length) {
+      throw new ApiError(403, '管理后台未配置管理员白名单（请配置 ADMIN_PHONES 或显式开启 ALLOW_OPEN_ADMIN=true）');
+    }
+    const caller = account(req, store.data).user.phone;
+    if (!admins.includes(caller)) throw new ApiError(403, deniedMsg);
+  };
+
   router.post('/courses/:courseId/episodes/:episodeId/auto-calibrate', async (req, res) => {
+    // 严格校验管理员权限：普通用户与游客禁止触发服务器下载讲义、重新识别与上传网盘题库
+    assertAdmin(req, '仅管理员拥有重新识别并上传云端题库的权限');
     const body = (req.body && typeof req.body === 'object' ? req.body : {}) as { force?: boolean; durationSec?: number };
     const result = await runEpisodeAutoCalibrate(req.params.courseId, req.params.episodeId, body);
     res.json({
@@ -333,16 +347,8 @@ export function courseRoutes(
     res.json({ paper: publicPaper(paper) });
   });
 
-  // Fail-closed admin guard: require explicit ADMIN_PHONES unless ALLOW_OPEN_ADMIN=true in local dev.
-  const admins = (env.ADMIN_PHONES || '').split(',').map(phone => phone.trim()).filter(Boolean);
-  const allowOpenAdmin = env.ALLOW_OPEN_ADMIN === 'true';
   router.use('/admin', (req, _res, next) => {
-    if (allowOpenAdmin) return next();
-    if (!admins.length) {
-      throw new ApiError(403, '管理后台未配置管理员白名单（请配置 ADMIN_PHONES 或显式开启 ALLOW_OPEN_ADMIN=true）');
-    }
-    const caller = account(req, store.data).user.phone;
-    if (!admins.includes(caller)) throw new ApiError(403, '没有课程管理权限');
+    assertAdmin(req, '没有课程管理权限');
     next();
   });
 
