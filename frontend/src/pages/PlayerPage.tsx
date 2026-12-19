@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Trash2,
   Video,
+  X,
 } from 'lucide-react';
 import { api, formatTime } from '../services/api';
 import { useApp } from '../context/AppContext';
@@ -1214,8 +1215,8 @@ export const PlayerPage: React.FC = () => {
           </div>
 
           {/* 2. 仿 B 站视频播放器容器 */}
-          <div className="rounded-xl overflow-hidden border border-[#E3E5E7] bg-white shadow-xs">
-            <div className="relative aspect-video bg-[#111318] text-white select-none overflow-hidden">
+          <div className="rounded-xl border border-[#E3E5E7] bg-white shadow-xs">
+            <div className="relative aspect-video bg-[#111318] text-white select-none rounded-t-xl">
               {useRealVideo ? (
                 <video
                   ref={videoRef}
@@ -1223,7 +1224,7 @@ export const PlayerPage: React.FC = () => {
                   poster={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover`}
                   playsInline
                   onClick={togglePlay}
-                  className="w-full h-full object-contain bg-black cursor-pointer"
+                  className="w-full h-full object-contain bg-black cursor-pointer rounded-t-xl"
                   onLoadedMetadata={handleVideoLoadedMetadata}
                   onCanPlay={(e) => {
                     setIsBuffering(false);
@@ -1260,7 +1261,7 @@ export const PlayerPage: React.FC = () => {
                 />
               ) : isShareRedirectMode ? (
                 /* 网页转链直达模式：零服务器视频带宽负载，直接跳转网盘原视频，服务器仅分发题目与选项 */
-                <div className="absolute inset-0 p-5 sm:p-7 flex flex-col justify-between bg-gradient-to-br from-[#141A29] via-[#101521] to-[#0B0F18]">
+                <div className="absolute inset-0 rounded-t-xl overflow-hidden p-5 sm:p-7 flex flex-col justify-between bg-gradient-to-br from-[#141A29] via-[#101521] to-[#0B0F18]">
                   <img
                     src={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover`}
                     alt=""
@@ -1323,7 +1324,7 @@ export const PlayerPage: React.FC = () => {
                 </div>
               ) : (
                 /* 当分享源处于演示/待填Cookie状态时，呈现高保真课件板书画布 */
-                <div className="absolute inset-0 p-4 sm:p-6 flex flex-col justify-between bg-gradient-to-br from-[#161B26] via-[#121620] to-[#0D1017]">
+                <div className="absolute inset-0 rounded-t-xl overflow-hidden p-4 sm:p-6 flex flex-col justify-between bg-gradient-to-br from-[#161B26] via-[#121620] to-[#0D1017]">
                   <div className="flex items-center justify-between text-xs text-slate-300/80 border-b border-white/10 pb-2">
                     <div className="flex items-center gap-2 min-w-0">
                       <span className="px-2 py-0.5 rounded bg-[#00AEEC]/20 text-[#4FD1FF] font-semibold shrink-0">
@@ -1363,165 +1364,6 @@ export const PlayerPage: React.FC = () => {
                       </span>
                     </div>
                   )}
-                </div>
-              )}
-
-              {/* 开课前：自选网盘一键转存本课讲义高转化浮层 */}
-              {handoutIntroVisible && (
-                <div className="absolute inset-0 z-20 bg-black/65 backdrop-blur-xs flex items-center justify-center p-4 pb-16">
-                  <div className="w-full max-w-md rounded-2xl bg-[#181B22]/95 border border-white/15 shadow-2xl overflow-hidden">
-                    <div className="h-1 w-full bg-gradient-to-r from-[#FB7299] via-[#FF9BB8] to-[#00AEEC]" />
-                    <div className="p-4 sm:p-5 space-y-3.5 text-left">
-                      <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#FB7299]/20 text-[#FF9BB8] font-semibold">
-                          <FileText className="w-3.5 h-3.5" />
-                          开课前建议 · 配套讲义
-                        </span>
-                        <span className="text-slate-400">支持站点 · 免费公益运营</span>
-                      </div>
-
-                      <div className="space-y-1">
-                        <h2 className="text-base sm:text-lg font-bold text-white leading-snug">
-                          积极转存讲义，助力网站服务器运营
-                        </h2>
-                        <p className="text-xs text-slate-300/90 leading-relaxed">
-                          转存可以转化为网盘返利用于网站服务器开销，请积极保存。配合讲义使用更方便，学习效率更高。
-                        </p>
-                      </div>
-
-                      <div className="rounded-xl bg-white/5 border border-white/10 px-3 py-2.5 flex items-center gap-3">
-                        <div className="w-9 h-9 rounded-lg bg-[#FB7299]/20 text-[#FF9BB8] flex items-center justify-center font-bold text-xs shrink-0">
-                          PDF
-                        </div>
-                        <div className="min-w-0 flex-1">
-                          <div className="text-xs sm:text-sm font-medium text-white truncate" title={activeEpisode.handoutFileName}>
-                            {activeEpisode.handoutFileName}
-                          </div>
-                          <div className="text-xs text-slate-400">{activeEpisode.handoutMeta}</div>
-                        </div>
-                      </div>
-
-                      {activeEpisode.handoutFiles && activeEpisode.handoutFiles.length > 1 && (
-                        <div className="rounded-xl bg-white/5 border border-white/10 px-3 py-2 space-y-1 max-h-24 overflow-y-auto text-xs">
-                          <div className="text-slate-400">本集已自动匹配 {activeEpisode.handoutFiles.length} 份配套讲义：</div>
-                          {activeEpisode.handoutFiles.map((hf) => (
-                            <div key={hf.id} className="flex items-center justify-between gap-2 text-slate-200">
-                              <span className="truncate" title={hf.name}>• {hf.name}</span>
-                              {hf.transferUrl && (
-                                <a
-                                  href={hf.transferUrl}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={() =>
-                                    void api.trackEvent({
-                                      type: 'handout_transfer',
-                                      courseId: course.id,
-                                      episodeId: activeEpisode.id,
-                                      provider: course.shareSource?.provider || 'baidu',
-                                    })
-                                  }
-                                  className="text-[#4FD1FF] hover:underline shrink-0"
-                                >
-                                  转存
-                                </a>
-                              )}
-                            </div>
-                          ))}
-                        </div>
-                      )}
-
-                      {/* 自选目标网盘胶囊 */}
-                      <div className="space-y-1.5">
-                        <div className="text-xs text-slate-400">选择转存目标网盘（免站内授权）：</div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {HANDOUT_DRIVES.map((d) => {
-                            const active = selectedHandoutDrive === d;
-                            const done = savedDrives.includes(d);
-                            const label = d === 'local' ? '本地PDF' : CLOUD_PROVIDER_META[d].label;
-                            const color = d === 'local' ? '#FB7299' : CLOUD_PROVIDER_META[d].color;
-                            return (
-                              <button
-                                key={d}
-                                onClick={() => setSelectedHandoutDrive(d)}
-                                className={`px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-all ${
-                                  active
-                                    ? 'bg-[#00AEEC]/20 border-[#00AEEC] text-white'
-                                    : 'bg-white/5 border-white/10 text-slate-300 hover:border-white/30'
-                                }`}
-                              >
-                                <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: color }} />
-                                <span>{label}</span>
-                                {done && <Check className="w-3 h-3 text-emerald-400" />}
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-1">
-                        <button
-                          onClick={() => handleHandoutTransfer(selectedHandoutDrive)}
-                          className={`flex-1 px-4 py-2.5 rounded-xl text-white text-xs sm:text-sm font-bold shadow-lg flex items-center justify-center gap-1.5 transition-all ${
-                            savedDrives.includes(selectedHandoutDrive)
-                              ? 'bg-emerald-500'
-                              : 'bg-[#FB7299] hover:bg-[#ff5e8c]'
-                          }`}
-                        >
-                          <Cloud className="w-4 h-4 shrink-0" />
-                          <span>
-                            {savedDrives.includes(selectedHandoutDrive)
-                              ? '✓ 已转存该目标'
-                              : selectedHandoutDrive === 'local'
-                                ? '立即下载本地 PDF'
-                                : `一键转存到 ${CLOUD_PROVIDER_META[selectedHandoutDrive].label}`}
-                          </span>
-                        </button>
-                        <button
-                          onClick={() => {
-                            setHandoutIntroVisible(false);
-                            togglePlay();
-                          }}
-                          className="px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-medium transition-colors shrink-0"
-                        >
-                          {savedDrives.length > 0 ? '开始听课 ▶' : '已做完，直接听课 →'}
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-              )}
-
-              {/* 流加载错误提示 */}
-              {streamError && (
-                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 max-w-lg px-3.5 py-2 rounded-xl bg-rose-600/95 text-white text-xs shadow-lg flex flex-wrap items-center gap-2.5">
-                  <span className="leading-snug flex-1">{streamError}</span>
-                  <button
-                    onClick={() => {
-                      streamRetryRef.current = 0;
-                      void fetchStreamInfo(course.id, activeEpisode.id);
-                    }}
-                    className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30 font-semibold shrink-0"
-                  >
-                    重试
-                  </button>
-                  {streamInfo?.shareDeepUrl && (
-                    <button
-                      onClick={openShareRedirectPlay}
-                      className="px-2 py-0.5 rounded bg-white text-rose-600 hover:bg-white/90 font-semibold shrink-0"
-                    >
-                      跳转原网盘
-                    </button>
-                  )}
-                </div>
-              )}
-
-              {/* 换题自动暂停提示 */}
-              {autoPauseBanner && (
-                <div className="absolute top-14 left-1/2 -translate-x-1/2 z-20 px-4 py-2 rounded-full bg-[#FB7299] text-white text-xs font-semibold shadow-lg flex items-center gap-2">
-                  <span>已切入新题目，视频已自动暂停，请先在右侧思考/作答</span>
-                  <button onClick={togglePlay} className="px-2 py-0.5 rounded bg-white/20 hover:bg-white/30">
-                    继续听讲
-                  </button>
                 </div>
               )}
 
@@ -1790,8 +1632,46 @@ export const PlayerPage: React.FC = () => {
               </div>
             </div>
 
+            {/* 移出播放窗口外：流加载异常提示条 & 换题自动暂停提示条（手机端绝不遮挡视频或被裁切） */}
+            {streamError && (
+              <div className="px-3 sm:px-4 py-2.5 bg-rose-50 border-t border-rose-200 text-rose-700 text-xs flex flex-wrap items-center justify-between gap-2">
+                <span className="leading-snug flex-1 min-w-[200px] font-medium">{streamError}</span>
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    onClick={() => {
+                      streamRetryRef.current = 0;
+                      void fetchStreamInfo(course.id, activeEpisode.id);
+                    }}
+                    className="px-2.5 py-1 rounded-md bg-rose-600 hover:bg-rose-700 text-white font-semibold transition-colors"
+                  >
+                    重试
+                  </button>
+                  {streamInfo?.shareDeepUrl && (
+                    <button
+                      onClick={openShareRedirectPlay}
+                      className="px-2.5 py-1 rounded-md bg-white border border-rose-300 text-rose-600 hover:bg-rose-100 font-semibold transition-colors"
+                    >
+                      跳转原网盘
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {autoPauseBanner && (
+              <div className="px-3 sm:px-4 py-2 bg-[#FB7299]/10 border-t border-[#FB7299]/30 text-[#FB7299] text-xs font-semibold flex flex-wrap items-center justify-between gap-2">
+                <span>已切入新题目，视频已自动暂停，请先思考/作答</span>
+                <button
+                  onClick={togglePlay}
+                  className="px-3 py-1 rounded-md bg-[#FB7299] hover:bg-[#ff5e8c] text-white transition-colors shrink-0"
+                >
+                  继续听讲 ▶
+                </button>
+              </div>
+            )}
+
             {/* 播放器底部速记条 */}
-            <div className="px-3 sm:px-4 py-2.5 border-t border-[#E3E5E7] bg-white flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div className="px-3 sm:px-4 py-2.5 border-t border-[#E3E5E7] bg-white rounded-b-xl flex flex-wrap items-center justify-between gap-2.5 text-xs">
               <div className="flex flex-wrap items-center gap-3 text-[#61666D]">
                 <span>
                   当前定位：
@@ -2845,6 +2725,146 @@ export const PlayerPage: React.FC = () => {
           </div>
         </aside>
       </div>
+
+      {/* 移出播放窗口外：开课前自选网盘一键转存讲义全屏居中提示卡（点进视频即显示，手机端完整展示不裁切） */}
+      {handoutIntroVisible && (
+        <div
+          className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
+          onClick={() => setHandoutIntroVisible(false)}
+        >
+          <div
+            className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl bg-[#181B22] border border-white/15 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="h-1 w-full bg-gradient-to-r from-[#FB7299] via-[#FF9BB8] to-[#00AEEC]" />
+            <div className="p-4 sm:p-5 space-y-3.5 text-left">
+              <div className="flex items-center justify-between gap-2 text-xs">
+                <span className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#FB7299]/20 text-[#FF9BB8] font-semibold">
+                  <FileText className="w-3.5 h-3.5" />
+                  开课前建议 · 配套讲义
+                </span>
+                <div className="flex items-center gap-2">
+                  <span className="text-slate-400 hidden sm:inline">支持站点 · 免费公益运营</span>
+                  <button
+                    onClick={() => setHandoutIntroVisible(false)}
+                    aria-label="关闭提示"
+                    className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+              </div>
+
+              <div className="space-y-1">
+                <h2 className="text-base sm:text-lg font-bold text-white leading-snug">
+                  积极转存讲义，助力网站服务器运营
+                </h2>
+                <p className="text-xs text-slate-300/90 leading-relaxed">
+                  转存可以转化为网盘返利用于网站服务器开销，请积极保存。配合讲义使用更方便，学习效率更高。
+                </p>
+              </div>
+
+              <div className="rounded-xl bg-white/5 border border-white/10 px-3 py-2.5 flex items-center gap-3">
+                <div className="w-9 h-9 rounded-lg bg-[#FB7299]/20 text-[#FF9BB8] flex items-center justify-center font-bold text-xs shrink-0">
+                  PDF
+                </div>
+                <div className="min-w-0 flex-1">
+                  <div className="text-xs sm:text-sm font-medium text-white truncate" title={activeEpisode.handoutFileName}>
+                    {activeEpisode.handoutFileName}
+                  </div>
+                  <div className="text-xs text-slate-400">{activeEpisode.handoutMeta}</div>
+                </div>
+              </div>
+
+              {activeEpisode.handoutFiles && activeEpisode.handoutFiles.length > 1 && (
+                <div className="rounded-xl bg-white/5 border border-white/10 px-3 py-2 space-y-1 max-h-28 overflow-y-auto text-xs">
+                  <div className="text-slate-400">本集已自动匹配 {activeEpisode.handoutFiles.length} 份配套讲义：</div>
+                  {activeEpisode.handoutFiles.map((hf) => (
+                    <div key={hf.id} className="flex items-center justify-between gap-2 text-slate-200">
+                      <span className="truncate" title={hf.name}>• {hf.name}</span>
+                      {hf.transferUrl && (
+                        <a
+                          href={hf.transferUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          onClick={() =>
+                            void api.trackEvent({
+                              type: 'handout_transfer',
+                              courseId: course.id,
+                              episodeId: activeEpisode.id,
+                              provider: course.shareSource?.provider || 'baidu',
+                            })
+                          }
+                          className="text-[#4FD1FF] hover:underline shrink-0"
+                        >
+                          转存
+                        </a>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {/* 自选目标网盘胶囊 */}
+              <div className="space-y-1.5">
+                <div className="text-xs text-slate-400">选择转存目标网盘（免站内授权）：</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {HANDOUT_DRIVES.map((d) => {
+                    const active = selectedHandoutDrive === d;
+                    const done = savedDrives.includes(d);
+                    const label = d === 'local' ? '本地PDF' : CLOUD_PROVIDER_META[d].label;
+                    const color = d === 'local' ? '#FB7299' : CLOUD_PROVIDER_META[d].color;
+                    return (
+                      <button
+                        key={d}
+                        onClick={() => setSelectedHandoutDrive(d)}
+                        className={`px-2.5 py-1 rounded-lg border text-xs font-medium inline-flex items-center gap-1.5 transition-all ${
+                          active
+                            ? 'bg-[#00AEEC]/20 border-[#00AEEC] text-white'
+                            : 'bg-white/5 border-white/10 text-slate-300 hover:border-white/30'
+                        }`}
+                      >
+                        <span className="w-1.5 h-1.5 rounded-full" style={{ backgroundColor: color }} />
+                        <span>{label}</span>
+                        {done && <Check className="w-3 h-3 text-emerald-400" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5 pt-1">
+                <button
+                  onClick={() => handleHandoutTransfer(selectedHandoutDrive)}
+                  className={`flex-1 px-4 py-2.5 rounded-xl text-white text-xs sm:text-sm font-bold shadow-lg flex items-center justify-center gap-1.5 transition-all ${
+                    savedDrives.includes(selectedHandoutDrive)
+                      ? 'bg-emerald-500'
+                      : 'bg-[#FB7299] hover:bg-[#ff5e8c]'
+                  }`}
+                >
+                  <Cloud className="w-4 h-4 shrink-0" />
+                  <span>
+                    {savedDrives.includes(selectedHandoutDrive)
+                      ? '✓ 已转存该目标'
+                      : selectedHandoutDrive === 'local'
+                        ? '立即下载本地 PDF'
+                        : `一键转存到 ${CLOUD_PROVIDER_META[selectedHandoutDrive].label}`}
+                  </span>
+                </button>
+                <button
+                  onClick={() => {
+                    setHandoutIntroVisible(false);
+                    togglePlay();
+                  }}
+                  className="px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-medium transition-colors shrink-0"
+                >
+                  {savedDrives.length > 0 ? '开始听课 ▶' : '已做完，直接听课 →'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
 
       <NearbyHandoutsModal
         open={nearbyHandoutsOpen}
