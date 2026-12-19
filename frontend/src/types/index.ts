@@ -131,6 +131,8 @@ export interface Course {
   published?: boolean;
   pinned?: boolean;
   playbackMode?: PlaybackMode;
+  episodeCount?: number;
+  questionCount?: number;
   episodes: Episode[];
 }
 

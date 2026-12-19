@@ -78,6 +78,7 @@ export const HomePage: React.FC = () => {
   const [courses, setCourses] = useState<Course[]>([]);
   const [latestHistory, setLatestHistory] = useState<WatchHistoryItem | null>(null);
   const [loading, setLoading] = useState(true);
+  const [visibleLimit, setVisibleLimit] = useState(24);
 
   const [transferTarget, setTransferTarget] = useState<{
     courseId: string;
@@ -97,13 +98,13 @@ export const HomePage: React.FC = () => {
 
   const isSpecialZone = activeExam === '真题区' || activeExam === '讲义区';
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (silent = false) => {
     if (activeExam === '真题区' || activeExam === '讲义区') {
       setLoading(false);
       return;
     }
     const seq = ++reqSeqRef.current;
-    setLoading(true);
+    if (!silent) setLoading(true);
     try {
       const [courseRes, historyRes] = await Promise.all([
         api.listCourses({
@@ -122,23 +123,27 @@ export const HomePage: React.FC = () => {
       setLatestHistory(historyRes.items[0] || null);
     } catch (e) {
       if (seq !== reqSeqRef.current) return;
-      showToast((e as Error).message);
+      if (!silent) showToast((e as Error).message);
     } finally {
       if (seq === reqSeqRef.current) setLoading(false);
     }
   }, [activeExam, activeSubject, activeModule, keyword, onlySeries, sortBy, showToast]);
 
   useEffect(() => {
-    void loadData();
+    setVisibleLimit(24);
+  }, [activeExam, activeSubject, activeModule, activeCollection, activeYear, onlySeries, sortBy, keyword]);
+
+  useEffect(() => {
+    void loadData(false);
   }, [loadData, user?.id]);
 
-  // 网盘分享链接发生变化或 SSE 重连时，自动刷新首页
+  // 网盘分享链接发生变化或 SSE 重连时，静默刷新首页（不闪烁骨架屏）
   useEffect(() => {
     const offShare = subscribeShareUpdates(() => {
-      void loadData();
+      void loadData(true);
     });
     const offReconnect = subscribeSseReconnect(() => {
-      void loadData();
+      void loadData(true);
     });
     return () => {
       offShare();
@@ -517,7 +522,7 @@ export const HomePage: React.FC = () => {
             <span className="text-xs text-[#61666D]">共 {visibleCourses.length} 门课程</span>
           </div>
           <div className="flex items-center gap-3 text-xs">
-            <button onClick={loadData} className="inline-flex items-center gap-1 text-[#61666D] hover:text-[#00AEEC]">
+            <button onClick={() => loadData(false)} className="inline-flex items-center gap-1 text-[#61666D] hover:text-[#00AEEC]">
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               刷新
             </button>
@@ -549,10 +554,14 @@ export const HomePage: React.FC = () => {
             当前分类筛选下暂无课程，试试切换其他考试大类或重置筛选。
           </div>
         ) : (
+          <>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-            {visibleCourses.map((c) => {
+            {visibleCourses.slice(0, visibleLimit).map((c) => {
               const firstEp = c.episodes[0];
-              const totalQ = c.episodes.reduce((acc, ep) => acc + (ep.questionBankRef?.questionCount || ep.questions.length), 0);
+              const totalEp = c.episodeCount ?? c.episodes.length;
+              const totalQ =
+                c.questionCount ??
+                c.episodes.reduce((acc, ep) => acc + (ep.questionBankRef?.questionCount || ep.questions.length), 0);
               const providerKey = c.shareSource?.provider || 'quark';
               const providerMeta = CLOUD_PROVIDER_META[providerKey];
               const examBg =
@@ -597,7 +606,7 @@ export const HomePage: React.FC = () => {
 
                     <div className="relative z-10 flex items-center justify-between text-xs">
                       <span className="px-2 py-0.5 rounded bg-black/60 backdrop-blur-[2px] text-slate-100">
-                        {c.isSeries ? `系列 ${c.episodes.length} 集` : '单集'} · {totalQ} 题
+                        {c.isSeries ? `系列 ${totalEp} 集` : '单集'} · {totalQ} 题
                       </span>
                       <span className="px-1.5 py-0.5 rounded bg-black/65 font-mono">
                         {firstEp && firstEp.durationSec > 0 ? formatTime(firstEp.durationSec) : '云端直链'}
@@ -660,6 +669,23 @@ export const HomePage: React.FC = () => {
               );
             })}
           </div>
+          {visibleCourses.length > visibleLimit && (
+            <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
+              <button
+                onClick={() => setVisibleLimit((n) => n + 24)}
+                className="px-5 py-2 rounded-xl bg-white border border-[#E3E5E7] hover:border-[#00AEEC] hover:text-[#00AEEC] text-xs font-semibold text-[#18191C] shadow-xs transition-colors"
+              >
+                加载更多课程（已显示 {Math.min(visibleLimit, visibleCourses.length)} / {visibleCourses.length} 门）
+              </button>
+              <button
+                onClick={() => setVisibleLimit(visibleCourses.length)}
+                className="px-3.5 py-2 rounded-xl bg-[#F6F7F8] hover:bg-[#E3E5E7] text-xs text-[#61666D] transition-colors"
+              >
+                全部展开
+              </button>
+            </div>
+          )}
+          </>
         )}
       </section>
       </>

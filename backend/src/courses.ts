@@ -105,7 +105,9 @@ function buildShareGroups(db: Database, watcher: ShareLinkWatcher): ShareLinkGro
   });
 }
 
-const countQuestions = (course: Course) => course.episodes.reduce((sum, ep) => sum + ep.questions.length, 0);
+const countQuestions = (course: Course) =>
+  course.questionCount ??
+  course.episodes.reduce((sum, ep) => sum + (ep.questionBankRef?.questionCount || ep.questions.length), 0);
 
 export function courseRoutes(
   store: JsonStore,
@@ -127,16 +129,8 @@ export function courseRoutes(
     const series = queryText(req.query.seriesOnly) === 'true';
     const compact = queryText(req.query.compact) === 'true';
     const sort = queryText(req.query.sort);
-    const items = store.data.catalog.map(entry => {
-      const course = publicCourse(entry);
-      return {
-        ...course,
-        episodes: course.episodes.map(({ handoutFiles: _hf, handoutLinks, ...ep }, idx) => ({
-          ...ep,
-          handoutLinks: compact && idx > 0 ? [] : handoutLinks,
-        })),
-      };
-    }).filter(course => {
+    const matched = store.data.catalog.filter(entry => {
+      const course = entry.course;
       if (course.published === false) return false;
       if (exam && exam !== 'all' && exam !== course.examCategory) return false;
       if (subject && !['all', '全部科目', course.subjectLabel, course.subject].includes(subject)) return false;
@@ -144,6 +138,48 @@ export function courseRoutes(
       if (series && !course.isSeries) return false;
       return matches(q, course.title, course.module, course.teacher, course.examCategory, course.subjectLabel)
         || course.episodes.some(ep => matches(q, ep.title));
+    });
+
+    const items = matched.map(entry => {
+      const course = publicCourse(entry);
+      const episodeCount = course.episodes.length;
+      const questionCount = course.episodes.reduce(
+        (sum, ep) => sum + (ep.questionBankRef?.questionCount || ep.questions.length),
+        0,
+      );
+      if (compact) {
+        const ep0 = course.episodes[0];
+        return {
+          ...course,
+          episodeCount,
+          questionCount,
+          episodes: ep0
+            ? [{
+                id: ep0.id,
+                code: ep0.code,
+                title: ep0.title,
+                subject: ep0.subject,
+                subjectLabel: ep0.subjectLabel,
+                durationSec: ep0.durationSec,
+                remoteFileId: ep0.remoteFileId,
+                remoteFileName: ep0.remoteFileName,
+                parseStatus: ep0.parseStatus,
+                parseProgress: ep0.parseProgress,
+                handoutFileName: ep0.handoutFileName,
+                handoutMeta: ep0.handoutMeta,
+                handoutLinks: ep0.handoutLinks,
+                questionBankRef: ep0.questionBankRef,
+                questions: [],
+              }]
+            : [],
+        };
+      }
+      return {
+        ...course,
+        episodeCount,
+        questionCount,
+        episodes: course.episodes.map(({ handoutFiles: _hf, ...ep }) => ep),
+      };
     });
     items.sort((a, b) => {
       const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));

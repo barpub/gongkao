@@ -1,6 +1,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { gzipSync } from 'node:zlib';
 import express, { type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
 import { createAdapters } from './adapters/index.js';
@@ -63,8 +64,35 @@ export async function createApp(options: Options = {}) {
   }
   app.disable('x-powered-by');
   app.disable('etag');
-  app.use('/api', (_req, res, next) => {
+  app.use('/api', (req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
+    const ae = String(req.headers['accept-encoding'] || '');
+    if (
+      ae.includes('gzip') &&
+      req.path !== '/events/stream' &&
+      !req.path.startsWith('/stream/')
+    ) {
+      const origSend = res.send.bind(res);
+      res.send = ((body?: unknown) => {
+        if (
+          !res.headersSent &&
+          !res.getHeader('Content-Encoding') &&
+          (typeof body === 'string' || Buffer.isBuffer(body))
+        ) {
+          const ct = String(res.getHeader('Content-Type') || '');
+          const compressible = !ct || /json|text|javascript|svg|xml/i.test(ct);
+          const raw = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
+          if (compressible && raw.length >= 1024) {
+            const gz = gzipSync(raw, { level: 5 });
+            res.setHeader('Content-Encoding', 'gzip');
+            res.setHeader('Vary', 'Accept-Encoding');
+            res.setHeader('Content-Length', String(gz.length));
+            return origSend(gz);
+          }
+        }
+        return origSend(body);
+      }) as typeof res.send;
+    }
     next();
   });
   app.use(express.json({ limit: '5mb' }));

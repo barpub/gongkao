@@ -100,6 +100,7 @@ export const PlayerPage: React.FC = () => {
   const [noteExportMenuOpen, setNoteExportMenuOpen] = useState(false);
   const [liveSyncNotice, setLiveSyncNotice] = useState<string | null>(null);
   const [episodeFilter, setEpisodeFilter] = useState('');
+  const [visibleEpLimit, setVisibleEpLimit] = useState(24);
 
   // 当路由切换到不同课程时重置初始参数（不因同课程切换 ?ep= 触发整课重载）
   useEffect(() => {
@@ -111,6 +112,7 @@ export const PlayerPage: React.FC = () => {
     setMediaDuration(0);
     setIsPlaying(false);
     setHandoutIntroVisible(t === 0);
+    setVisibleEpLimit(24);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [courseId]);
 
@@ -1700,66 +1702,84 @@ export const PlayerPage: React.FC = () => {
 
               <div ref={playlistScrollRef} className="p-3 overflow-x-auto scroll-smooth">
                 <div className="flex items-stretch gap-2.5 w-max">
-                  {course.episodes
-                    .filter((ep) => {
-                      const kw = episodeFilter.trim().toLowerCase();
+                  {(() => {
+                    const kw = episodeFilter.trim().toLowerCase();
+                    const filtered = course.episodes.filter((ep) => {
                       if (!kw) return true;
                       return (
                         ep.title.toLowerCase().includes(kw) ||
                         ep.code.toLowerCase().includes(kw) ||
                         ep.handoutFileName.toLowerCase().includes(kw)
                       );
-                    })
-                    .map((ep) => {
-                    const active = ep.id === activeEpisode.id;
-                    const epQCount = ep.questionBankRef?.questionCount || ep.questions.length;
+                    });
+                    const activeIdx = filtered.findIndex((ep) => ep.id === activeEpisode.id);
+                    const effectiveLimit = Math.max(visibleEpLimit, activeIdx >= 0 ? activeIdx + 12 : 24);
+                    const shown = filtered.slice(0, effectiveLimit);
+                    const remaining = filtered.length - shown.length;
                     return (
-                      <button
-                        key={ep.id}
-                        onClick={() => handleSelectEpisode(ep)}
-                        className={`group w-[212px] shrink-0 text-left rounded-lg border overflow-hidden transition-all flex flex-col ${
-                          active
-                            ? 'bg-[#FB7299]/10 border-[#FB7299] shadow-xs'
-                            : 'bg-[#F6F7F8] border-[#E3E5E7] hover:border-[#00AEEC]'
-                        }`}
-                      >
-                        <div className="relative aspect-video w-full bg-[#141822] overflow-hidden">
-                          <img
-                            src={`/api/courses/${course.id}/episodes/${ep.id}/cover`}
-                            alt={ep.title}
-                            loading="lazy"
-                            decoding="async"
-                            className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
-                          />
-                          <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-black/35 pointer-events-none" />
-                          <span
-                            className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[11px] font-mono font-bold ${
-                              active ? 'bg-[#FB7299] text-white' : 'bg-black/65 text-white'
-                            }`}
+                      <>
+                        {shown.map((ep) => {
+                          const active = ep.id === activeEpisode.id;
+                          const epQCount = ep.questionBankRef?.questionCount || ep.questions.length;
+                          return (
+                            <button
+                              key={ep.id}
+                              onClick={() => handleSelectEpisode(ep)}
+                              className={`group w-[212px] shrink-0 text-left rounded-lg border overflow-hidden transition-all flex flex-col ${
+                                active
+                                  ? 'bg-[#FB7299]/10 border-[#FB7299] shadow-xs'
+                                  : 'bg-[#F6F7F8] border-[#E3E5E7] hover:border-[#00AEEC]'
+                              }`}
+                            >
+                              <div className="relative aspect-video w-full bg-[#141822] overflow-hidden">
+                                <img
+                                  src={`/api/courses/${course.id}/episodes/${ep.id}/cover`}
+                                  alt={ep.title}
+                                  loading="lazy"
+                                  decoding="async"
+                                  className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-300"
+                                />
+                                <div className="absolute inset-0 bg-gradient-to-t from-black/70 via-transparent to-black/35 pointer-events-none" />
+                                <span
+                                  className={`absolute top-1.5 left-1.5 px-1.5 py-0.5 rounded text-[11px] font-mono font-bold ${
+                                    active ? 'bg-[#FB7299] text-white' : 'bg-black/65 text-white'
+                                  }`}
+                                >
+                                  {ep.code}
+                                </span>
+                                {active ? (
+                                  <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-[#FB7299] text-white text-[11px] font-semibold">
+                                    播放中
+                                  </span>
+                                ) : epQCount > 0 ? (
+                                  <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[11px] font-medium">
+                                    {epQCount} 题
+                                  </span>
+                                ) : null}
+                                <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/65 text-slate-100 text-[10px] font-mono">
+                                  {ep.durationSec > 0 ? formatTime(ep.durationSec) : '云端直链'}
+                                </span>
+                              </div>
+                              <div className="p-2 flex-1 flex flex-col justify-between">
+                                <div className={`text-xs leading-snug line-clamp-2 ${active ? 'text-[#FB7299] font-semibold' : 'text-[#18191C]'}`}>
+                                  {ep.title}
+                                </div>
+                              </div>
+                            </button>
+                          );
+                        })}
+                        {remaining > 0 && (
+                          <button
+                            onClick={() => setVisibleEpLimit((n) => Math.max(n, effectiveLimit) + 30)}
+                            className="w-[150px] shrink-0 rounded-lg border border-dashed border-[#C9CCD0] hover:border-[#00AEEC] bg-[#F6F7F8] hover:bg-[#00AEEC]/5 text-[#61666D] hover:text-[#00AEEC] p-3 flex flex-col items-center justify-center gap-1.5 text-xs font-semibold transition-colors"
                           >
-                            {ep.code}
-                          </span>
-                          {active ? (
-                            <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-[#FB7299] text-white text-[11px] font-semibold">
-                              播放中
-                            </span>
-                          ) : epQCount > 0 ? (
-                            <span className="absolute top-1.5 right-1.5 px-1.5 py-0.5 rounded bg-emerald-600/90 text-white text-[11px] font-medium">
-                              {epQCount} 题
-                            </span>
-                          ) : null}
-                          <span className="absolute bottom-1.5 right-1.5 px-1.5 py-0.5 rounded bg-black/65 text-slate-100 text-[10px] font-mono">
-                            {ep.durationSec > 0 ? formatTime(ep.durationSec) : '云端直链'}
-                          </span>
-                        </div>
-                        <div className="p-2 flex-1 flex flex-col justify-between">
-                          <div className={`text-xs leading-snug line-clamp-2 ${active ? 'text-[#FB7299] font-semibold' : 'text-[#18191C]'}`}>
-                            {ep.title}
-                          </div>
-                        </div>
-                      </button>
+                            <span>加载更多选集</span>
+                            <span className="text-[11px] font-normal text-[#9499A0]">剩余 {remaining} 集</span>
+                          </button>
+                        )}
+                      </>
                     );
-                  })}
+                  })()}
                 </div>
               </div>
             </div>
