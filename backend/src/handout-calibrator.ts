@@ -12,7 +12,8 @@ import {
   uploadQuestionBankToCloud,
   type CloudQuestionBankFile,
 } from './question-bank-cloud.js';
-import type { CourseQuestion, Episode, EpisodeQuestionBankRef, QuestionOption, ShenlunMaterialPage } from './types.js';
+import type { JsonStore } from './store.js';
+import type { CloudProvider, CourseQuestion, Episode, EpisodeQuestionBankRef, QuestionOption, ShenlunMaterialPage } from './types.js';
 
 const MAX_HANDOUT_BYTES = 25 * 1024 * 1024; // 25 MB safety cap in memory (zero disk storage)
 
@@ -669,4 +670,358 @@ export async function autoCalibrateEpisodeFromHandout(
     remotePath: questionBankRef.remotePath,
     parseMode,
   };
+}
+
+export interface WholeSiteCalibrationLog {
+  time: string;
+  message: string;
+  ok: boolean;
+}
+
+export interface WholeSiteCalibrationStatus {
+  running: boolean;
+  stopRequested: boolean;
+  startedAt?: string;
+  finishedAt?: string;
+  totalEpisodes: number;
+  alreadyCalibratedEpisodes: number;
+  pendingEpisodes: number;
+  uniqueHandoutsTotal: number;
+  uniqueHandoutsProcessed: number;
+  uniqueHandoutsSucceeded: number;
+  uniqueHandoutsFailed: number;
+  episodesNewlyBound: number;
+  currentCourseTitle?: string;
+  currentHandoutName?: string;
+  recentLogs: WholeSiteCalibrationLog[];
+}
+
+interface PendingHandoutTask {
+  courseId: string;
+  courseTitle: string;
+  subject: Episode['subject'];
+  source: CatalogEntry['source'];
+  handoutFile: RemoteFile;
+  episodes: Array<{ episodeId: string; title: string; durationSec: number; remoteFileId: string; remoteFileName: string }>;
+}
+
+/**
+ * Background deduplicated whole-site calibrator:
+ * - Groups uncalibrated episodes by unique handout file ID (8x+ fewer downloads!)
+ * - Downloads & parses each unique PDF/DOCX ONCE, uploads ONE shared `.kgq.json` via OpenList / Baidu PCS
+ * - Auto-binds `questionBankRef` to every episode sharing that handout & flushes `store.json` in batches (zero local question bloat)
+ * - Resumable & stoppable cleanly with live status polling.
+ */
+export class WholeSiteCalibrator {
+  private running = false;
+  private stopRequested = false;
+  private startedAt?: string;
+  private finishedAt?: string;
+  private uniqueHandoutsTotal = 0;
+  private uniqueHandoutsProcessed = 0;
+  private uniqueHandoutsSucceeded = 0;
+  private uniqueHandoutsFailed = 0;
+  private episodesNewlyBound = 0;
+  private currentCourseTitle?: string;
+  private currentHandoutName?: string;
+  private recentLogs: WholeSiteCalibrationLog[] = [];
+
+  constructor(
+    private readonly store: JsonStore,
+    private readonly adapters?: Adapters,
+    private readonly cloudConfig?: RuntimeCloudConfig,
+  ) {}
+
+  private log(message: string, ok: boolean) {
+    this.recentLogs.unshift({ time: new Date().toISOString(), message, ok });
+    if (this.recentLogs.length > 40) this.recentLogs.length = 40;
+  }
+
+  private computeCatalogCounts() {
+    let totalEpisodes = 0;
+    let alreadyCalibratedEpisodes = 0;
+    for (const entry of this.store.data.catalog) {
+      if (entry.course.published === false) continue;
+      for (const ep of entry.course.episodes) {
+        totalEpisodes++;
+        if ((ep.questionBankRef && ep.questionBankRef.storage !== 'local') || ep.questions.length > 0) {
+          alreadyCalibratedEpisodes++;
+        }
+      }
+    }
+    return {
+      totalEpisodes,
+      alreadyCalibratedEpisodes,
+      pendingEpisodes: Math.max(0, totalEpisodes - alreadyCalibratedEpisodes),
+    };
+  }
+
+  getStatus(): WholeSiteCalibrationStatus {
+    const counts = this.computeCatalogCounts();
+    return {
+      running: this.running,
+      stopRequested: this.stopRequested,
+      startedAt: this.startedAt,
+      finishedAt: this.finishedAt,
+      ...counts,
+      uniqueHandoutsTotal: this.uniqueHandoutsTotal,
+      uniqueHandoutsProcessed: this.uniqueHandoutsProcessed,
+      uniqueHandoutsSucceeded: this.uniqueHandoutsSucceeded,
+      uniqueHandoutsFailed: this.uniqueHandoutsFailed,
+      episodesNewlyBound: this.episodesNewlyBound,
+      currentCourseTitle: this.currentCourseTitle,
+      currentHandoutName: this.currentHandoutName,
+      recentLogs: this.recentLogs.slice(0, 20),
+    };
+  }
+
+  stop(): WholeSiteCalibrationStatus {
+    if (this.running) {
+      this.stopRequested = true;
+      this.log('管理员已请求暂停全站批量校准，正在保存已完成进度...', true);
+    }
+    return this.getStatus();
+  }
+
+  private buildTasks(options?: { force?: boolean; provider?: CloudProvider | 'all' }): PendingHandoutTask[] {
+    const force = Boolean(options?.force);
+    const providerFilter = options?.provider && options.provider !== 'all' ? options.provider : undefined;
+    const byKey = new Map<string, PendingHandoutTask>();
+
+    // Prioritize pinned & visible top courses first so homepage courses finish in the first minute!
+    const entries = [...this.store.data.catalog]
+      .filter(e => e.course.published !== false && (!providerFilter || e.source.provider === providerFilter))
+      .sort((a, b) => Number(Boolean(b.course.pinned)) - Number(Boolean(a.course.pinned)));
+
+    const openlistEnabled = Boolean(this.adapters?.openlist?.enabled);
+    for (const entry of entries) {
+      const { course, source } = entry;
+      const catalog = entry.handoutCatalog ?? [];
+      if (!catalog.length) continue;
+
+      // Skip providers without any download credentials configured (e.g. Quark without Cookie or OpenList mount)
+      const adapter = this.adapters?.[source.provider];
+      const hasBaiduCred = source.provider === 'baidu' && Boolean(this.cloudConfig?.baiduCookie);
+      const hasAdapterCred = Boolean(adapter?.canStream?.(source));
+      if (!hasBaiduCred && !hasAdapterCred && !openlistEnabled) continue;
+
+      const supportedPdfs = catalog.filter(
+        f => isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES),
+      );
+      if (!supportedPdfs.length) continue;
+      const fallbackPdf = supportedPdfs.find(f => !/答案|简版解析/.test(f.name)) ?? supportedPdfs[0];
+
+      for (const ep of course.episodes) {
+        if (!force && ((ep.questionBankRef && ep.questionBankRef.storage !== 'local') || ep.questions.length > 0)) {
+          continue;
+        }
+        let chosen: RemoteFile | undefined;
+        if (ep.handoutFiles?.length) {
+          const matched = ep.handoutFiles
+            .map(h => catalog.find(f => f.id === h.id))
+            .filter((f): f is RemoteFile => Boolean(f && isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES)));
+          chosen = matched.find(f => !/答案|简版解析/.test(f.name)) ?? matched[0];
+        }
+        if (!chosen) chosen = fallbackPdf;
+        if (!chosen) continue;
+
+        const groupKey = `${course.id}:${chosen.id}`;
+        let task = byKey.get(groupKey);
+        if (!task) {
+          task = {
+            courseId: course.id,
+            courseTitle: course.title,
+            subject: ep.subject,
+            source: structuredClone(source),
+            handoutFile: structuredClone(chosen),
+            episodes: [],
+          };
+          byKey.set(groupKey, task);
+        }
+        task.episodes.push({
+          episodeId: ep.id,
+          title: ep.title,
+          durationSec: ep.durationSec || 2400,
+          remoteFileId: ep.remoteFileId,
+          remoteFileName: ep.remoteFileName,
+        });
+      }
+    }
+
+    return [...byKey.values()];
+  }
+
+  start(options?: { force?: boolean; provider?: CloudProvider | 'all' }): WholeSiteCalibrationStatus {
+    if (this.running) return this.getStatus();
+    if (!this.adapters) throw new ApiError(500, '网盘适配器未初始化');
+
+    const tasks = this.buildTasks(options);
+    this.running = true;
+    this.stopRequested = false;
+    this.startedAt = new Date().toISOString();
+    this.finishedAt = undefined;
+    this.uniqueHandoutsTotal = tasks.length;
+    this.uniqueHandoutsProcessed = 0;
+    this.uniqueHandoutsSucceeded = 0;
+    this.uniqueHandoutsFailed = 0;
+    this.episodesNewlyBound = 0;
+    this.currentCourseTitle = undefined;
+    this.currentHandoutName = undefined;
+    this.recentLogs = [];
+
+    const totalTargetedEps = tasks.reduce((sum, t) => sum + t.episodes.length, 0);
+    this.log(`启动全站去重批量校准：共 ${tasks.length} 份唯一讲义，覆盖 ${totalTargetedEps} 集视频`, true);
+
+    void this.runQueue(tasks).catch(err => {
+      this.log(`全站批量校准异常终止：${(err as Error).message}`, false);
+      this.running = false;
+      this.finishedAt = new Date().toISOString();
+    });
+
+    return this.getStatus();
+  }
+
+  private async runQueue(tasks: PendingHandoutTask[]) {
+    type PendingBind = {
+      courseId: string;
+      episodeIds: string[];
+      ref: EpisodeQuestionBankRef;
+      handoutFileName: string;
+    };
+    const pendingBinds: PendingBind[] = [];
+
+    const flushBinds = async () => {
+      if (!pendingBinds.length) return;
+      const batch = pendingBinds.splice(0, pendingBinds.length);
+      const now = new Date().toISOString();
+      await this.store.update(db => {
+        for (const item of batch) {
+          const entry = db.catalog.find(e => e.course.id === item.courseId);
+          if (!entry) continue;
+          const idSet = new Set(item.episodeIds);
+          for (const ep of entry.course.episodes) {
+            if (!idSet.has(ep.id)) continue;
+            ep.questionBankRef = item.ref;
+            ep.parseStatus = 'done';
+            ep.parseProgress = 100;
+            ep.handoutFileName = item.handoutFileName;
+            // 云端已保存 .kgq.json，不在本地 store.json 重复存题干
+            ep.questions = [];
+            delete ep.materials;
+          }
+          entry.course.updatedAt = now;
+        }
+      });
+    };
+
+    const concurrency = 2;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (!this.stopRequested) {
+        const idx = cursor++;
+        if (idx >= tasks.length) break;
+        const task = tasks[idx];
+        this.currentCourseTitle = task.courseTitle;
+        this.currentHandoutName = task.handoutFile.name;
+
+        try {
+          const fakeEntry = { source: task.source } as CatalogEntry;
+          const { buffer } = await fetchHandoutBytes(fakeEntry, task.handoutFile, this.adapters!, this.cloudConfig);
+          const { pages, fullText } = await extractHandoutText(task.handoutFile.name, buffer);
+
+          const avgDur = Math.round(
+            task.episodes.reduce((s, e) => s + e.durationSec, 0) / Math.max(1, task.episodes.length),
+          );
+          let questions: CourseQuestion[] = [];
+          let materials: ShenlunMaterialPage[] | undefined;
+          let parseMode: AutoCalibrateResult['parseMode'] = 'topic_cards';
+
+          const shenlunParsed = parseShenlunHandout(fullText, task.courseTitle, task.handoutFile.name, avgDur);
+          if (shenlunParsed && (task.subject === 'shenlun' || shenlunParsed.materials.length >= 2)) {
+            questions = shenlunParsed.questions;
+            materials = shenlunParsed.materials;
+            parseMode = 'shenlun_paper';
+          } else {
+            const mcqs = parseMultipleChoiceQuestions(fullText, task.courseTitle, task.handoutFile.name, avgDur);
+            if (mcqs.length >= 2) {
+              questions = mcqs;
+              parseMode = 'xingce_mcq';
+            } else {
+              questions = parseTopicCards(pages, fullText, task.courseTitle, task.handoutFile.name, avgDur);
+              parseMode = 'topic_cards';
+            }
+          }
+
+          if (!questions.length) {
+            throw new Error('未能从讲义提取到题目或专题段落');
+          }
+
+          const now = new Date().toISOString();
+          const firstEp = task.episodes[0];
+          const cloudPayload: CloudQuestionBankFile = {
+            schema: 'kaogong-questions/v1',
+            courseId: task.courseId,
+            episodeId: `handout-${task.handoutFile.id}`,
+            episodeTitle: `${task.courseTitle} · ${task.handoutFile.name}`,
+            remoteFileId: firstEp.remoteFileId,
+            remoteFileName: firstEp.remoteFileName,
+            durationSec: avgDur,
+            sourceHandoutName: task.handoutFile.name,
+            parseMode,
+            generatedAt: now,
+            questions,
+            ...(materials?.length ? { materials } : {}),
+          };
+
+          const ref = await uploadQuestionBankToCloud(cloudPayload, this.adapters, this.cloudConfig);
+          if (ref.storage === 'local') {
+            throw new Error('未检测到可写云端存储（OpenList 或百度网盘）');
+          }
+
+          pendingBinds.push({
+            courseId: task.courseId,
+            episodeIds: task.episodes.map(e => e.episodeId),
+            ref,
+            handoutFileName: task.handoutFile.name,
+          });
+          this.uniqueHandoutsSucceeded++;
+          this.episodesNewlyBound += task.episodes.length;
+          this.log(
+            `✅ ${task.courseTitle}：《${task.handoutFile.name}》→ ${questions.length} 题已上传至 ${ref.storage === 'openlist' ? 'OpenList' : '百度网盘'}，自动绑定 ${task.episodes.length} 集`,
+            true,
+          );
+
+          if (pendingBinds.length >= 10) {
+            await flushBinds();
+          }
+        } catch (err) {
+          this.uniqueHandoutsFailed++;
+          this.log(`⚠️ ${task.courseTitle}：《${task.handoutFile.name}》跳过：${(err as Error).message}`, false);
+        } finally {
+          this.uniqueHandoutsProcessed++;
+        }
+
+        // Gentle pacing to respect cloud API rate limits
+        await new Promise(r => setTimeout(r, 250));
+      }
+    };
+
+    try {
+      await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker()));
+      await flushBinds();
+      this.log(
+        this.stopRequested
+          ? `已暂停：本轮完成 ${this.uniqueHandoutsSucceeded} 份讲义，新绑定 ${this.episodesNewlyBound} 集云端题库`
+          : `🎉 全站批量校准完成：成功 ${this.uniqueHandoutsSucceeded} 份讲义，跳过/失败 ${this.uniqueHandoutsFailed} 份，累计新绑定 ${this.episodesNewlyBound} 集！`,
+        true,
+      );
+    } finally {
+      this.running = false;
+      this.stopRequested = false;
+      this.currentCourseTitle = undefined;
+      this.currentHandoutName = undefined;
+      this.finishedAt = new Date().toISOString();
+    }
+  }
 }

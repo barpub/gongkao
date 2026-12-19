@@ -410,6 +410,43 @@ export const api = {
   deleteAdminFeedback(id: string) {
     return request<{ ok: boolean }>(`/api/admin/feedback/${encodeURIComponent(id)}`, { method: 'DELETE' });
   },
+  getWholeSiteCalibrationStatus() {
+    return request<{
+      ok: boolean;
+      status: {
+        running: boolean;
+        stopRequested: boolean;
+        startedAt?: string;
+        finishedAt?: string;
+        totalEpisodes: number;
+        alreadyCalibratedEpisodes: number;
+        pendingEpisodes: number;
+        uniqueHandoutsTotal: number;
+        uniqueHandoutsProcessed: number;
+        uniqueHandoutsSucceeded: number;
+        uniqueHandoutsFailed: number;
+        episodesNewlyBound: number;
+        currentCourseTitle?: string;
+        currentHandoutName?: string;
+        recentLogs: Array<{ time: string; message: string; ok: boolean }>;
+      };
+    }>('/api/admin/calibrate-all/status');
+  },
+  startWholeSiteCalibration(payload?: { force?: boolean; provider?: CloudProvider | 'all' }) {
+    return request<{ ok: boolean; status: Awaited<ReturnType<typeof api.getWholeSiteCalibrationStatus>>['status'] }>(
+      '/api/admin/calibrate-all/start',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload || {}),
+      }
+    );
+  },
+  stopWholeSiteCalibration() {
+    return request<{ ok: boolean; status: Awaited<ReturnType<typeof api.getWholeSiteCalibrationStatus>>['status'] }>(
+      '/api/admin/calibrate-all/stop',
+      { method: 'POST' }
+    );
+  },
 
   // Admin: Cloud Config (OpenList + Baidu M3U8 + 5大网盘融合配置), Analytics, Live Course Control & Calibration
   getCloudConfig() {

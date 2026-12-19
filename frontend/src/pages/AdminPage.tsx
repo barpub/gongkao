@@ -88,6 +88,7 @@ export const AdminPage: React.FC = () => {
   const [feedbackPendingCount, setFeedbackPendingCount] = useState(0);
   const [feedbackFilter, setFeedbackFilter] = useState<'pending' | 'resolved' | 'all'>('pending');
   const [recalFbId, setRecalFbId] = useState<string | null>(null);
+  const [wholeCal, setWholeCal] = useState<Awaited<ReturnType<typeof api.getWholeSiteCalibrationStatus>>['status'] | null>(null);
   const [paperSearchQ, setPaperSearchQ] = useState('');
   const [dailySync, setDailySync] = useState<Awaited<ReturnType<typeof api.getDailySyncStatus>>['dailySync'] | null>(null);
   const [demoCount, setDemoCount] = useState(0);
@@ -184,7 +185,7 @@ export const AdminPage: React.FC = () => {
   const loadAll = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [aRes, cRes, tRes, cfgRes, olRes, grpRes, dailyRes, papersRes, fbRes] = await Promise.all([
+      const [aRes, cRes, tRes, cfgRes, olRes, grpRes, dailyRes, papersRes, fbRes, wholeRes] = await Promise.all([
         api.getAdminAnalytics(),
         api.listAdminCourses(),
         api.listTasks(),
@@ -194,6 +195,7 @@ export const AdminPage: React.FC = () => {
         api.getDailySyncStatus().catch(() => null),
         api.listAdminPapers().catch(() => null),
         api.listAdminFeedback().catch(() => null),
+        api.getWholeSiteCalibrationStatus().catch(() => null),
       ]);
       setAdminLocked(false);
       setLockReason('');
@@ -216,6 +218,9 @@ export const AdminPage: React.FC = () => {
       if (fbRes) {
         setFeedbacks(fbRes.items);
         setFeedbackPendingCount(fbRes.pendingCount);
+      }
+      if (wholeRes) {
+        setWholeCal(wholeRes.status);
       }
       setOlUrl(cfgRes.config.openlistBaseUrl);
       setOlRoot(cfgRes.config.openlistRoot);
@@ -521,6 +526,17 @@ export const AdminPage: React.FC = () => {
       showToast((e as Error).message);
     }
   };
+
+  useEffect(() => {
+    if (!wholeCal?.running) return;
+    const timer = window.setInterval(() => {
+      api
+        .getWholeSiteCalibrationStatus()
+        .then((r) => setWholeCal(r.status))
+        .catch(() => {});
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [wholeCal?.running]);
 
   // Baidu QR polling effect
   useEffect(() => {
@@ -1561,6 +1577,95 @@ export const AdminPage: React.FC = () => {
               )}
             </div>
           </div>
+
+          {/* 全站去重批量自动校准并上传云端题库 (.kgq.json) */}
+          {wholeCal && (
+            <div className="rounded-2xl bg-gradient-to-r from-emerald-50 via-white to-[#F0FAFF] border border-emerald-200 p-4 space-y-3 shadow-xs">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="font-bold text-sm text-[#18191C] flex items-center gap-2">
+                    <span>☁️ 全站一键自动校准所有视频并上传云端题库 (.kgq.json)</span>
+                    {wholeCal.running && (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[11px] font-semibold animate-pulse">
+                        后台运行中
+                      </span>
+                    )}
+                  </div>
+                  <div className="text-[#61666D]">
+                    按唯一讲义自动去重解析一次 → 上传 OpenList / 百度网盘 → 批量自动绑定全部对应选集（本地不存题干，下次打开秒读）。已校准{' '}
+                    <strong className="text-emerald-700">{wholeCal.alreadyCalibratedEpisodes}</strong> / {wholeCal.totalEpisodes} 集（待校准 {wholeCal.pendingEpisodes} 集）。
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {wholeCal.running ? (
+                    <button
+                      onClick={async () => {
+                        const r = await api.stopWholeSiteCalibration();
+                        setWholeCal(r.status);
+                        showToast('已发送暂停指令，正在保存已完成进度');
+                      }}
+                      className="px-3.5 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-semibold"
+                    >
+                      暂停校准任务
+                    </button>
+                  ) : (
+                    <button
+                      onClick={async () => {
+                        try {
+                          const r = await api.startWholeSiteCalibration({ provider: 'all' });
+                          setWholeCal(r.status);
+                          showToast(`已启动全站后台自动校准（共 ${r.status.uniqueHandoutsTotal} 份唯一讲义）`);
+                        } catch (e) {
+                          showToast((e as Error).message);
+                        }
+                      }}
+                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-semibold shadow-xs"
+                    >
+                      一键校准全站视频并上传网盘
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              {(wholeCal.running || wholeCal.uniqueHandoutsProcessed > 0) && (
+                <div className="space-y-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[#61666D]">
+                    <span>
+                      唯一讲义进度：<strong className="text-[#18191C]">{wholeCal.uniqueHandoutsProcessed}</strong> / {wholeCal.uniqueHandoutsTotal} 份（成功{' '}
+                      <strong className="text-emerald-600">{wholeCal.uniqueHandoutsSucceeded}</strong>，跳过 {wholeCal.uniqueHandoutsFailed}）· 本轮新绑定{' '}
+                      <strong className="text-[#FB7299]">{wholeCal.episodesNewlyBound}</strong> 集
+                    </span>
+                    {wholeCal.currentHandoutName && (
+                      <span className="truncate max-w-md text-[#00AEEC]">
+                        当前：{wholeCal.currentCourseTitle} / {wholeCal.currentHandoutName}
+                      </span>
+                    )}
+                  </div>
+                  <div className="h-2 rounded-full bg-white border border-emerald-200 overflow-hidden">
+                    <div
+                      className="h-full bg-gradient-to-r from-emerald-500 to-[#00AEEC] transition-all duration-300"
+                      style={{
+                        width: `${
+                          wholeCal.uniqueHandoutsTotal > 0
+                            ? Math.min(100, Math.round((wholeCal.uniqueHandoutsProcessed / wholeCal.uniqueHandoutsTotal) * 100))
+                            : 0
+                        }%`,
+                      }}
+                    />
+                  </div>
+                  {wholeCal.recentLogs.length > 0 && (
+                    <div className="max-h-28 overflow-y-auto rounded-lg bg-white/90 border border-[#E3E5E7] p-2 space-y-1 text-[11px] font-mono">
+                      {wholeCal.recentLogs.slice(0, 8).map((l, idx) => (
+                        <div key={idx} className={l.ok ? 'text-[#18191C]' : 'text-amber-700'}>
+                          {l.message}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
 
           <div className="rounded-2xl bg-white border border-[#E3E5E7] p-3.5 flex flex-wrap items-center justify-between gap-3 shadow-xs">
             <div className="flex items-center gap-2 flex-1 min-w-[220px] bg-[#F6F7F8] border border-[#E3E5E7] rounded-lg px-3 py-1.5">

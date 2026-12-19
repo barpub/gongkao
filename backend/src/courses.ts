@@ -7,7 +7,7 @@ import { pollBaiduQrLogin, startBaiduQrLogin } from './baidu-qr.js';
 import { handoutMeta } from './catalog.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
 import type { EmbeddedOpenlist } from './embedded-openlist.js';
-import { autoCalibrateEpisodeFromHandout, type AutoCalibrateResult } from './handout-calibrator.js';
+import { autoCalibrateEpisodeFromHandout, WholeSiteCalibrator, type AutoCalibrateResult } from './handout-calibrator.js';
 import { locateNearbyHandouts, queryHandoutLibrary, queryPaperFiles } from './library.js';
 import { ApiError, byCourse, bySource, findEpisode, publicCourse, publicPaper, purgeCourses, purgePapersByShareUrl, type Database } from './model.js';
 import { loadQuestionBankFromCloud } from './question-bank-cloud.js';
@@ -412,6 +412,26 @@ export function courseRoutes(
   router.use('/admin', (req, _res, next) => {
     assertAdmin(req, '没有课程管理权限');
     next();
+  });
+
+  // 全站去重批量自动校准并上传云端题库 (.kgq.json) 后台任务控制器
+  const wholeSiteCalibrator = new WholeSiteCalibrator(store, adapters, cloudConfig);
+  router.get('/admin/calibrate-all/status', (_req, res) => {
+    res.json({ ok: true, status: wholeSiteCalibrator.getStatus() });
+  });
+  router.post('/admin/calibrate-all/start', (req, res) => {
+    const body = (req.body && typeof req.body === 'object' ? req.body : {}) as {
+      force?: boolean;
+      provider?: CloudProvider | 'all';
+    };
+    const status = wholeSiteCalibrator.start({
+      force: Boolean(body.force),
+      provider: body.provider || 'all',
+    });
+    res.json({ ok: true, status });
+  });
+  router.post('/admin/calibrate-all/stop', (_req, res) => {
+    res.json({ ok: true, status: wholeSiteCalibrator.stop() });
   });
 
   // 管理员：查看、标记处理与删除学员纠错反馈
