@@ -1,5 +1,5 @@
 import { ApiError, sha256, type RemoteFile } from '../model.js';
-import type { CloudProvider, HandoutLink, ShareSource } from '../types.js';
+import type { BaiduM3u8Quality, CloudProvider, HandoutLink, ShareSource } from '../types.js';
 
 export const providers = ['baidu', 'quark', 'uc', 'aliyun', '123pan'] as const;
 const mediaDomains: Record<CloudProvider, string[]> = {
@@ -79,7 +79,7 @@ export interface ShareProviderAdapter {
   checkShareAlive?(source: SourceConfig): Promise<{ alive: boolean; reason?: string }>;
   listFiles(source: SourceConfig, fallback: RemoteFile[]): Promise<Directory>;
   resolveStreamUrl(source: SourceConfig, file: RemoteFile): Promise<StreamTarget>;
-  resolveM3u8?(source: SourceConfig, file: RemoteFile): Promise<M3u8Playlist>;
+  resolveM3u8?(source: SourceConfig, file: RemoteFile, qualityOverride?: BaiduM3u8Quality): Promise<M3u8Playlist>;
   transferLink(link?: Pick<HandoutLink, 'url' | 'extractCode'>): HandoutLink;
 }
 

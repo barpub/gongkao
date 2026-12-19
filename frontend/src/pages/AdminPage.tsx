@@ -133,7 +133,7 @@ export const AdminPage: React.FC = () => {
   const [olPassword, setOlPassword] = useState('');
   const [olUse302, setOlUse302] = useState(true);
   const [bdCookieInput, setBdCookieInput] = useState('');
-  const [bdQuality, setBdQuality] = useState<BaiduM3u8Quality>('M3U8_AUTO_720');
+  const [bdQuality, setBdQuality] = useState<BaiduM3u8Quality>('M3U8_AUTO_480');
   const [defaultMode, setDefaultMode] = useState<PlaybackMode>('baidu_m3u8');
   const [savingCloud, setSavingCloud] = useState(false);
   const [testingOl, setTestingOl] = useState(false);
@@ -2407,8 +2407,9 @@ export const AdminPage: React.FC = () => {
                         onChange={(e) => setBdQuality(e.target.value as BaiduM3u8Quality)}
                         className="w-full rounded-lg bg-white border border-[#E3E5E7] px-3 py-2 outline-none"
                       >
-                        <option value="M3U8_AUTO_720">720P 自动高清（推荐）</option>
-                        <option value="M3U8_AUTO_480">480P 省流流畅（非会员最稳）</option>
+                        <option value="M3U8_AUTO_480">480P 流畅省流（默认推荐 · 低码率秒播）</option>
+                        <option value="M3U8_AUTO_360">360P 极速弱网（最省流量）</option>
+                        <option value="M3U8_AUTO_720">720P 自动高清</option>
                         <option value="M3U8_AUTO_1080">1080P 超清（需 SVIP）</option>
                         <option value="M3U8_FLV_264_480">480P 兼容流</option>
                       </select>

@@ -14,7 +14,25 @@ import type { RuntimeCloudConfig } from './cloud-config.js';
 import { buildProviderDeepLink } from './handout-matcher.js';
 import { ApiError, byId, bySource, findEpisode, sha256, type CatalogEntry, type RemoteFile } from './model.js';
 import type { JsonStore } from './store.js';
-import type { StreamInfo } from './types.js';
+import type { BaiduM3u8Quality, StreamInfo } from './types.js';
+
+const ALLOWED_M3U8_QUALITIES = new Set<BaiduM3u8Quality>([
+  'M3U8_AUTO_360',
+  'M3U8_AUTO_480',
+  'M3U8_AUTO_720',
+  'M3U8_AUTO_1080',
+  'M3U8_FLV_264_480',
+]);
+
+function parseRequestedQuality(raw: unknown): BaiduM3u8Quality | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim().toUpperCase();
+  if (trimmed === '360' || trimmed === '360P') return 'M3U8_AUTO_360';
+  if (trimmed === '480' || trimmed === '480P') return 'M3U8_AUTO_480';
+  if (trimmed === '720' || trimmed === '720P') return 'M3U8_AUTO_720';
+  if (trimmed === '1080' || trimmed === '1080P') return 'M3U8_AUTO_1080';
+  return ALLOWED_M3U8_QUALITIES.has(trimmed as BaiduM3u8Quality) ? (trimmed as BaiduM3u8Quality) : undefined;
+}
 
 const maxRedirects = 4;
 const linkLifetime = 60;
@@ -374,10 +392,11 @@ export class StreamProxy {
     }
   }
 
-  private async fetchM3u8(entry: CatalogEntry, file: RemoteFile): Promise<M3u8Playlist> {
+  private async fetchM3u8(entry: CatalogEntry, file: RemoteFile, quality?: BaiduM3u8Quality): Promise<M3u8Playlist> {
     const { source } = entry;
     const version = fileVersion(entry, file);
-    const key = `m3u8/${source.id}/${version}/${file.id}`;
+    const effectiveQuality = quality ?? this.cloudConfig?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
+    const key = `m3u8/${source.id}/${version}/${file.id}/${effectiveQuality}`;
     const saved = this.m3u8Cache.get(key);
     if (saved && saved.expires > Date.now()) {
       return saved.playlist;
@@ -387,7 +406,7 @@ export class StreamProxy {
     const adapter = this.adapters[source.provider];
     const work = (async (): Promise<M3u8Playlist> => {
       if (adapter.resolveM3u8 && adapter.canM3u8?.(source)) {
-        return adapter.resolveM3u8(source, file);
+        return adapter.resolveM3u8(source, file, quality);
       }
       // If OpenList is configured and returns an M3U8 URL, fetch the playlist text from OpenList's raw_url.
       const target = await this.link(entry, file);
@@ -735,9 +754,11 @@ export class StreamProxy {
     if (req.query.v !== undefined && req.query.v !== expectedV) {
       throw new ApiError(409, '该视频文件已更新，请重新获取播放地址');
     }
-    const playlist = await this.fetchM3u8(entry, file);
+    const requestedQuality = parseRequestedQuality(req.query.quality);
+    const effectiveQuality = requestedQuality ?? this.cloudConfig?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
+    const playlist = await this.fetchM3u8(entry, file, requestedQuality);
     const proxySegments = req.query.proxySegments === '1';
-    const playlistKey = `${entry.source.id}/${expectedV}/${file.id}`;
+    const playlistKey = `${entry.source.id}/${expectedV}/${file.id}/${effectiveQuality}`;
     const body = this.rewriteM3u8(playlist, proxySegments, playlistKey);
     // Warm up the first few segments in parallel immediately so playback starts without stalling!
     if (proxySegments) {

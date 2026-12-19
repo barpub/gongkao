@@ -250,16 +250,16 @@ export class BaiduShareAdapter extends BaseShareAdapter {
     }
   }
 
-  async resolveM3u8(source: SourceConfig, file: RemoteFile): Promise<M3u8Playlist> {
+  async resolveM3u8(source: SourceConfig, file: RemoteFile, qualityOverride?: BaiduM3u8Quality): Promise<M3u8Playlist> {
     if (!this.currentCookie()) {
       throw new ApiError(401, '尚未配置站端 BAIDU_COOKIE，无法抓取百度 M3U8 流');
     }
     if (!/^\d+$/.test(file.id)) {
       throw new ApiError(400, '该选集缺少有效的百度文件 ID (fs_id)');
     }
-    const preferred = this.runtime?.baiduM3u8Quality ?? 'M3U8_AUTO_720';
+    const preferred = qualityOverride ?? this.runtime?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
     const qualities: BaiduM3u8Quality[] = Array.from(
-      new Set([preferred, 'M3U8_AUTO_720', 'M3U8_AUTO_480', 'M3U8_FLV_264_480'] as BaiduM3u8Quality[]),
+      new Set([preferred, 'M3U8_AUTO_480', 'M3U8_AUTO_360', 'M3U8_FLV_264_480', 'M3U8_AUTO_720'] as BaiduM3u8Quality[]),
     );
 
     let lastErr = '百度网盘未返回有效 M3U8 播放列表（可能是 Cookie 已过期或触发风控）';

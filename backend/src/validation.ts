@@ -15,7 +15,7 @@ const folderPath = z.string().trim().max(1024);
 const autoPollSeconds = z.int().min(1).max(86400);
 
 export const playbackMode = z.enum(['baidu_m3u8', 'share_redirect', 'direct_url', 'proxy_stream']);
-export const baiduM3u8Quality = z.enum(['M3U8_AUTO_720', 'M3U8_AUTO_480', 'M3U8_AUTO_1080', 'M3U8_FLV_264_480']);
+export const baiduM3u8Quality = z.enum(['M3U8_AUTO_360', 'M3U8_AUTO_480', 'M3U8_AUTO_720', 'M3U8_AUTO_1080', 'M3U8_FLV_264_480']);
 
 export const cloudConfigPatch = z.strictObject({
   openlistBaseUrl: z.string().trim().max(512).optional(),

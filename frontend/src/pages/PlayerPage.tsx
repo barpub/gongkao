@@ -37,6 +37,69 @@ import {
 const HANDOUT_DRIVES: (CloudProvider | 'local')[] = ['quark', 'baidu', 'uc', 'aliyun', '123pan', 'local'];
 const NOTE_TAGS: NoteTag[] = ['个人讲解', '答题思路', '高频坑点', '速记口诀'];
 
+type ConcreteQuality = 'M3U8_AUTO_360' | 'M3U8_AUTO_480' | 'M3U8_AUTO_720' | 'M3U8_AUTO_1080';
+type QualityMode = 'auto' | ConcreteQuality;
+
+const QUALITY_STORAGE_KEY = 'kaogong_video_quality';
+const QUALITY_ORDER: ConcreteQuality[] = ['M3U8_AUTO_360', 'M3U8_AUTO_480', 'M3U8_AUTO_720', 'M3U8_AUTO_1080'];
+const QUALITY_META: Record<ConcreteQuality, { short: string; label: string; desc: string }> = {
+  M3U8_AUTO_360: { short: '360P', label: '极速 360P', desc: '弱网省流 · 极速缓冲' },
+  M3U8_AUTO_480: { short: '480P', label: '流畅 480P', desc: '默认低码率 · 兼顾清晰与流畅' },
+  M3U8_AUTO_720: { short: '720P', label: '高清 720P', desc: '清晰板书' },
+  M3U8_AUTO_1080: { short: '1080P', label: '超清 1080P', desc: '高码率原画（需较好网络）' },
+};
+
+interface BrowserConnection {
+  effectiveType?: string;
+  downlink?: number;
+  saveData?: boolean;
+  addEventListener?: (type: string, listener: () => void) => void;
+  removeEventListener?: (type: string, listener: () => void) => void;
+}
+
+function getNavigatorConnection(): BrowserConnection | undefined {
+  return (navigator as unknown as { connection?: BrowserConnection }).connection;
+}
+
+function pickInitialAutoQuality(): ConcreteQuality {
+  const conn = getNavigatorConnection();
+  if (conn) {
+    if (
+      conn.saveData ||
+      conn.effectiveType === 'slow-2g' ||
+      conn.effectiveType === '2g' ||
+      conn.effectiveType === '3g' ||
+      (typeof conn.downlink === 'number' && conn.downlink > 0 && conn.downlink < 2.5)
+    ) {
+      return 'M3U8_AUTO_360';
+    }
+  }
+  return 'M3U8_AUTO_480';
+}
+
+function loadSavedQualityMode(): QualityMode {
+  try {
+    const raw = window.localStorage.getItem(QUALITY_STORAGE_KEY);
+    if (
+      raw === 'auto' ||
+      raw === 'M3U8_AUTO_360' ||
+      raw === 'M3U8_AUTO_480' ||
+      raw === 'M3U8_AUTO_720' ||
+      raw === 'M3U8_AUTO_1080'
+    ) {
+      return raw;
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'auto';
+}
+
+function appendQualityParam(url: string, quality: ConcreteQuality): string {
+  const sep = url.includes('?') ? '&' : '?';
+  return `${url}${sep}quality=${encodeURIComponent(quality)}`;
+}
+
 export const PlayerPage: React.FC = () => {
   const { courseId = 'c2' } = useParams();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -74,6 +137,12 @@ export const PlayerPage: React.FC = () => {
   const [savedDrivesByEp, setSavedDrivesByEp] = useState<Record<string, string[]>>({});
   const [barDriveMenuOpen, setBarDriveMenuOpen] = useState(false);
   const [questionPickerOpen, setQuestionPickerOpen] = useState(false);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [qualityMode, setQualityMode] = useState<QualityMode>(loadSavedQualityMode);
+  const [autoQuality, setAutoQuality] = useState<ConcreteQuality>(pickInitialAutoQuality);
+  const [autoDowngraded, setAutoDowngraded] = useState(false);
+  const qualitySwitchTimeRef = useRef<number | null>(null);
+  const lastDowngradeAtRef = useRef<number>(0);
   const [nearbyHandoutsOpen, setNearbyHandoutsOpen] = useState(false);
   const [feedbackOpen, setFeedbackOpen] = useState(false);
   const [feedbackDefaultCat, setFeedbackDefaultCat] = useState<FeedbackCategory>('wrong_answer');
@@ -359,7 +428,55 @@ export const PlayerPage: React.FC = () => {
     setEffectiveVideoSrc(streamInfo?.streamUrl || '');
   }, [streamInfo?.streamUrl]);
 
-  // 挂载 hls.js 播放百度 M3U8 / OpenList M3U8 流（百度直连无 CORS 头，直接走签名分片代理避免首帧重置卡死）
+  const activeQuality: ConcreteQuality = qualityMode === 'auto' ? autoQuality : qualityMode;
+
+  const handleSelectQuality = useCallback(
+    (nextMode: QualityMode) => {
+      setQualityMenuOpen(false);
+      if (videoRef.current && videoRef.current.currentTime > 0.5) {
+        qualitySwitchTimeRef.current = videoRef.current.currentTime;
+        if (!videoRef.current.paused) wantPlayRef.current = true;
+      }
+      setQualityMode(nextMode);
+      setAutoDowngraded(false);
+      if (nextMode === 'auto') {
+        const picked = pickInitialAutoQuality();
+        setAutoQuality(picked);
+        showToast(`已开启自动画质（当前 ${QUALITY_META[picked].label}，弱网自动降画质）`);
+      } else {
+        showToast(`已切换画质为 ${QUALITY_META[nextMode].label}`);
+      }
+      try {
+        window.localStorage.setItem(QUALITY_STORAGE_KEY, nextMode);
+      } catch {
+        // ignore storage errors
+      }
+    },
+    [showToast]
+  );
+
+  // 监听浏览器网络状态变化：弱网（2G/3G/省流模式）时自动降至极速 360P
+  useEffect(() => {
+    if (qualityMode !== 'auto') return;
+    const conn = getNavigatorConnection();
+    if (!conn?.addEventListener) return;
+    const onConnChange = () => {
+      const next = pickInitialAutoQuality();
+      if (next === 'M3U8_AUTO_360' && autoQuality !== 'M3U8_AUTO_360') {
+        if (videoRef.current && videoRef.current.currentTime > 0.5) {
+          qualitySwitchTimeRef.current = videoRef.current.currentTime;
+          if (!videoRef.current.paused) wantPlayRef.current = true;
+        }
+        setAutoQuality('M3U8_AUTO_360');
+        setAutoDowngraded(true);
+        showToast('检测到当前网络较弱，已自动切换至 极速 360P 保障流畅播放');
+      }
+    };
+    conn.addEventListener('change', onConnChange);
+    return () => conn.removeEventListener?.('change', onConnChange);
+  }, [qualityMode, autoQuality, showToast]);
+
+  // 挂载 hls.js 播放百度 M3U8 / OpenList M3U8 流（默认低码率流畅档，弱网卡顿自动降画质并无感续播）
   useEffect(() => {
     const video = videoRef.current;
     if (!isHlsMode || !streamInfo?.streamUrl || !video) {
@@ -371,7 +488,13 @@ export const PlayerPage: React.FC = () => {
     }
 
     const preferProxy = streamInfo.provider === 'baidu' && Boolean(streamInfo.fallbackProxyStreamUrl);
-    const initialSrc = preferProxy ? streamInfo.fallbackProxyStreamUrl! : streamInfo.streamUrl;
+    const baseSrc = preferProxy ? streamInfo.fallbackProxyStreamUrl! : streamInfo.streamUrl;
+    const initialSrc = streamInfo.provider === 'baidu' ? appendQualityParam(baseSrc, activeQuality) : baseSrc;
+    const fallbackSrc = streamInfo.fallbackProxyStreamUrl
+      ? streamInfo.provider === 'baidu'
+        ? appendQualityParam(streamInfo.fallbackProxyStreamUrl, activeQuality)
+        : streamInfo.fallbackProxyStreamUrl
+      : undefined;
     let usedFallback = preferProxy;
 
     const resumeIfWanted = () => {
@@ -389,8 +512,29 @@ export const PlayerPage: React.FC = () => {
       }
     };
 
+    const tryAutoDowngrade = (reason: string): boolean => {
+      if (streamInfo.provider !== 'baidu') return false;
+      const now = Date.now();
+      if (now - lastDowngradeAtRef.current < 15_000) return false;
+      const curIdx = QUALITY_ORDER.indexOf(activeQuality);
+      if (curIdx <= 0) return false;
+      const lower = QUALITY_ORDER[curIdx - 1];
+      lastDowngradeAtRef.current = now;
+      if (video.currentTime > 0.5) {
+        qualitySwitchTimeRef.current = video.currentTime;
+      }
+      if (!video.paused) wantPlayRef.current = true;
+      setQualityMode('auto');
+      setAutoQuality(lower);
+      setAutoDowngraded(true);
+      showToast(`检测到${reason}，已自动降低画质至 ${QUALITY_META[lower].label} 保障流畅播放`);
+      return true;
+    };
+
     if (Hls.isSupported()) {
       let networkRetryCount = 0;
+      let slowFragCount = 0;
+      let stallTimes: number[] = [];
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
@@ -411,7 +555,30 @@ export const PlayerPage: React.FC = () => {
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         networkRetryCount = 0;
         setStreamError(null);
+        if (qualitySwitchTimeRef.current !== null) {
+          const targetSec = qualitySwitchTimeRef.current;
+          qualitySwitchTimeRef.current = null;
+          try {
+            video.currentTime = targetSec;
+          } catch {
+            // ignore seek error before metadata ready
+          }
+        }
         resumeIfWanted();
+      });
+      hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+        const stats = data.frag?.stats?.loading;
+        if (!stats || !stats.end || !stats.start) return;
+        const loadMs = stats.end - stats.start;
+        if (loadMs > 3800) {
+          slowFragCount += 1;
+          if (slowFragCount >= 2) {
+            slowFragCount = 0;
+            tryAutoDowngrade('当前网速偏慢');
+          }
+        } else if (loadMs < 1800) {
+          slowFragCount = 0;
+        }
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
         const isCorsFragError =
@@ -422,23 +589,36 @@ export const PlayerPage: React.FC = () => {
           (data.fatal || isCorsFragError) &&
           data.type === Hls.ErrorTypes.NETWORK_ERROR &&
           !usedFallback &&
-          streamInfo.fallbackProxyStreamUrl
+          fallbackSrc
         ) {
           usedFallback = true;
-          hls.loadSource(streamInfo.fallbackProxyStreamUrl);
+          hls.loadSource(fallbackSrc);
           hls.startLoad();
           return;
         }
+        if (
+          data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
+          data.details === Hls.ErrorDetails.FRAG_LOAD_TIMEOUT
+        ) {
+          const now = Date.now();
+          stallTimes = [...stallTimes.filter((t) => now - t < 25_000), now];
+          if (stallTimes.length >= 2 && tryAutoDowngrade('播放缓冲卡顿')) {
+            return;
+          }
+        }
         if (!data.fatal) return;
-        if (data.type === Hls.ErrorTypes.NETWORK_ERROR && networkRetryCount < 2) {
-          networkRetryCount += 1;
-          setIsBuffering(true);
-          window.setTimeout(() => {
-            if (hlsRef.current === hls) {
-              hls.startLoad();
-            }
-          }, 900 * networkRetryCount);
-          return;
+        if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
+          if (tryAutoDowngrade('视频流加载缓慢')) return;
+          if (networkRetryCount < 2) {
+            networkRetryCount += 1;
+            setIsBuffering(true);
+            window.setTimeout(() => {
+              if (hlsRef.current === hls) {
+                hls.startLoad();
+              }
+            }, 900 * networkRetryCount);
+            return;
+          }
         }
         if (data.type === Hls.ErrorTypes.MEDIA_ERROR) {
           hls.recoverMediaError();
@@ -457,11 +637,11 @@ export const PlayerPage: React.FC = () => {
     }
 
     if (video.canPlayType('application/vnd.apple.mpegurl')) {
-      video.src = streamInfo.streamUrl;
+      video.src = initialSrc;
     } else {
       setStreamError('当前浏览器不支持 HLS M3U8 播放，请更换 Chrome / Edge / Safari 或点击跳转原网盘播放。');
     }
-  }, [isHlsMode, streamInfo?.provider, streamInfo?.streamUrl, streamInfo?.fallbackProxyStreamUrl, showToast]);
+  }, [isHlsMode, streamInfo?.provider, streamInfo?.streamUrl, streamInfo?.fallbackProxyStreamUrl, activeQuality, showToast]);
 
   const trackVideoPlayOnce = useCallback(
     (type: 'video_play' | 'share_open' = 'video_play') => {
@@ -1520,6 +1700,82 @@ export const PlayerPage: React.FC = () => {
                   </div>
 
                   <div className="flex items-center gap-2">
+                    {isHlsMode && streamInfo?.provider === 'baidu' && (
+                      <div className="relative">
+                        <button
+                          onClick={() => {
+                            setQuestionPickerOpen(false);
+                            setQualityMenuOpen((v) => !v);
+                          }}
+                          title="切换视频画质（自动模式会在网络波动时自动降低画质）"
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded transition-colors ${
+                            autoDowngraded
+                              ? 'bg-amber-500/30 text-amber-200 border border-amber-400/40'
+                              : qualityMenuOpen
+                                ? 'bg-[#00AEEC] text-white'
+                                : 'bg-white/10 hover:bg-white/20 text-white'
+                          }`}
+                        >
+                          <span>
+                            {qualityMode === 'auto'
+                              ? `自动·${QUALITY_META[activeQuality].short}`
+                              : QUALITY_META[activeQuality].short}
+                          </span>
+                        </button>
+
+                        {qualityMenuOpen && (
+                          <div className="absolute right-0 bottom-full mb-2 z-40 w-52 rounded-xl bg-[#181B22]/95 border border-white/15 shadow-2xl backdrop-blur-md overflow-hidden text-left">
+                            <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between text-[11px] text-slate-300">
+                              <span className="font-semibold text-white">清晰度切换</span>
+                              <span className="text-[10px] text-slate-400">低画质更流畅</span>
+                            </div>
+                            <div className="p-1.5 space-y-0.5">
+                              <button
+                                onClick={() => handleSelectQuality('auto')}
+                                className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors flex items-center justify-between gap-2 ${
+                                  qualityMode === 'auto'
+                                    ? 'bg-[#00AEEC] text-white font-semibold'
+                                    : 'text-slate-200 hover:bg-white/10'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="text-xs">自动（弱网降画质）</div>
+                                  <div className={`text-[10px] ${qualityMode === 'auto' ? 'text-white/85' : 'text-slate-400'}`}>
+                                    当前：{QUALITY_META[activeQuality].label}
+                                  </div>
+                                </div>
+                                {qualityMode === 'auto' && <Check className="w-3.5 h-3.5 shrink-0" />}
+                              </button>
+                              {(['M3U8_AUTO_1080', 'M3U8_AUTO_720', 'M3U8_AUTO_480', 'M3U8_AUTO_360'] as ConcreteQuality[]).map(
+                                (qKey) => {
+                                  const meta = QUALITY_META[qKey];
+                                  const selected = qualityMode === qKey;
+                                  return (
+                                    <button
+                                      key={qKey}
+                                      onClick={() => handleSelectQuality(qKey)}
+                                      className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors flex items-center justify-between gap-2 ${
+                                        selected
+                                          ? 'bg-[#FB7299] text-white font-semibold'
+                                          : 'text-slate-200 hover:bg-white/10'
+                                      }`}
+                                    >
+                                      <div className="min-w-0">
+                                        <div className="text-xs">{meta.label}</div>
+                                        <div className={`text-[10px] ${selected ? 'text-white/85' : 'text-slate-400'}`}>
+                                          {meta.desc}
+                                        </div>
+                                      </div>
+                                      {selected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                    </button>
+                                  );
+                                }
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
                     <button onClick={cycleSpeed} className="px-2 py-0.5 rounded hover:bg-white/15 font-mono">
                       {speed}x
                     </button>

@@ -3,7 +3,7 @@ export type SubjectMode = 'xingce' | 'shenlun';
 export type CloudProvider = 'baidu' | 'quark' | 'uc' | 'aliyun' | '123pan';
 export type NoteTag = '个人讲解' | '答题思路' | '高频坑点' | '速记口诀';
 export type PlaybackMode = 'baidu_m3u8' | 'share_redirect' | 'direct_url' | 'proxy_stream';
-export type BaiduM3u8Quality = 'M3U8_AUTO_720' | 'M3U8_AUTO_480' | 'M3U8_AUTO_1080' | 'M3U8_FLV_264_480';
+export type BaiduM3u8Quality = 'M3U8_AUTO_360' | 'M3U8_AUTO_480' | 'M3U8_AUTO_720' | 'M3U8_AUTO_1080' | 'M3U8_FLV_264_480';
 
 export const CLOUD_PROVIDER_META: Record<CloudProvider, { label: string; color: string; short: string }> = {
   baidu: { label: '百度网盘', color: '#3B82F6', short: '百度' },

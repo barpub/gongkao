@@ -131,7 +131,7 @@ export class RuntimeCloudConfig {
   }
 
   get baiduM3u8Quality(): BaiduM3u8Quality {
-    return this.saved().baiduM3u8Quality ?? 'M3U8_AUTO_720';
+    return this.saved().baiduM3u8Quality ?? 'M3U8_AUTO_480';
   }
 
   get baiduPublicList(): boolean {
