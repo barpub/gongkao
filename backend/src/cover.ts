@@ -210,7 +210,22 @@ async function fetchBaiduVideoThumb(
       const cookie = await getNetdiskCookie(cloudConfig.baiduCookie);
       const dir = file.fullPath!.slice(0, file.fullPath!.lastIndexOf('/')) || '/';
       const dirMap = await getBaiduDirThumbs(dir, cookie);
-      const thumbUrl = dirMap?.byId.get(String(file.id)) || dirMap?.byName.get(file.name);
+      let thumbUrl = dirMap?.byId.get(String(file.id)) || dirMap?.byName.get(file.name);
+      // Fallback: query by fs_id directly so moved/reorganized Baidu videos still get real HD thumbnails
+      if (!thumbUrl && /^\d+$/.test(String(file.id || ''))) {
+        const fsidUrl = `https://pan.baidu.com/api/filemetas?fsids=${encodeURIComponent(`[${file.id}]`)}&thumb=1&web=1&app_id=250528&clienttype=0`;
+        const metaRes = await fetch(fsidUrl, {
+          headers: { 'user-agent': UA, Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+          signal: AbortSignal.timeout(10_000),
+        });
+        if (metaRes.ok) {
+          const metaJson = (await metaRes.json().catch(() => ({}))) as {
+            info?: Array<{ thumbs?: { url3?: string; url2?: string; url1?: string } }>;
+          };
+          const t = metaJson.info?.[0]?.thumbs;
+          thumbUrl = t?.url3 || t?.url2 || t?.url1;
+        }
+      }
       if (!thumbUrl) return null;
 
       const res = await fetch(thumbUrl, {

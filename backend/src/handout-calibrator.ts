@@ -141,34 +141,64 @@ async function fetchHandoutBytes(
       }
   }
 
-  // Channel 2: Baidu official /api/filemetas signed dlink + User-Agent: pan.baidu.com (avoids hitcode:104 403 on larger PDFs)
+  // Channel 2: Baidu official /api/filemetas signed dlink + User-Agent: pan.baidu.com
+  // Prefer fsids=[file.id] FIRST so files still download even after folders were moved/reorganized in Baidu Netdisk!
   if (source.provider === 'baidu' && cloudConfig?.baiduCookie) {
     try {
       const cookie = await getBaiduNetdiskCookie(cloudConfig.baiduCookie);
-      if (file.fullPath) {
-        // 2a. Web /api/filemetas signed dlink (most reliable across all file sizes)
+      let dlink: string | undefined;
+      let resolvedPath = file.fullPath;
+
+      // 2a-1. Query by numeric fs_id first (resilient to folder moves)
+      if (/^\d+$/.test(String(file.id || ''))) {
+        const fsidUrl = `https://pan.baidu.com/api/filemetas?dlink=1&fsids=${encodeURIComponent(`[${file.id}]`)}&web=1&app_id=250528&clienttype=0`;
+        const metaRes = await fetch(fsidUrl, {
+          headers: { 'user-agent': browserAgent, Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+          signal: AbortSignal.timeout(12_000),
+        });
+        const metaJson = (await metaRes.json().catch(() => ({}))) as {
+          errno?: number;
+          info?: Array<{ dlink?: string; path?: string; errno?: number }>;
+        };
+        if (metaJson.info?.[0]?.dlink) {
+          dlink = metaJson.info[0].dlink;
+          if (metaJson.info[0].path) resolvedPath = metaJson.info[0].path;
+        }
+      }
+
+      // 2a-2. Fallback: query by fullPath
+      if (!dlink && file.fullPath) {
         const metaUrl = `https://pan.baidu.com/api/filemetas?dlink=1&target=${encodeURIComponent(JSON.stringify([file.fullPath]))}&web=1&app_id=250528&clienttype=0`;
         const metaRes = await fetch(metaUrl, {
           headers: { 'user-agent': browserAgent, Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
           signal: AbortSignal.timeout(12_000),
         });
-        const metaJson = (await metaRes.json().catch(() => ({}))) as { errno?: number; info?: Array<{ dlink?: string }> };
-        const dlink = metaJson.info?.[0]?.dlink;
-        if (dlink) {
-          const res = await fetch(dlink, {
-            headers: { 'user-agent': 'pan.baidu.com', Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
-            signal: AbortSignal.timeout(30_000),
-          });
-          if (res.ok) {
-            const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
-            if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
-          } else {
-            errors.push(`Baidu dlink HTTP ${res.status}`);
-          }
+        const metaJson = (await metaRes.json().catch(() => ({}))) as {
+          errno?: number;
+          info?: Array<{ dlink?: string; path?: string }>;
+        };
+        if (metaJson.info?.[0]?.dlink) {
+          dlink = metaJson.info[0].dlink;
+          if (metaJson.info[0].path) resolvedPath = metaJson.info[0].path;
         }
+      }
 
-        // 2b. Direct PCS download with pan.baidu.com UA fallback
-        const dlUrl = `https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=${encodeURIComponent(file.fullPath)}`;
+      if (dlink) {
+        const res = await fetch(dlink, {
+          headers: { 'user-agent': 'pan.baidu.com', Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (res.ok) {
+          const buffer = await readResponseBuffer(res, MAX_HANDOUT_BYTES);
+          if (buffer.length > 100) return { buffer, channel: 'baidu_pcs' };
+        } else {
+          errors.push(`Baidu dlink HTTP ${res.status}`);
+        }
+      }
+
+      // 2b. Direct PCS download with pan.baidu.com UA fallback
+      if (resolvedPath) {
+        const dlUrl = `https://d.pcs.baidu.com/rest/2.0/pcs/file?method=download&app_id=250528&path=${encodeURIComponent(resolvedPath)}`;
         const res = await fetch(dlUrl, {
           headers: { 'user-agent': 'pan.baidu.com', Cookie: cookie },
           signal: AbortSignal.timeout(30_000),
@@ -697,11 +727,13 @@ export interface WholeSiteCalibrationStatus {
 }
 
 interface PendingHandoutTask {
+  groupKey: string;
   courseId: string;
   courseTitle: string;
   subject: Episode['subject'];
   source: CatalogEntry['source'];
   handoutFile: RemoteFile;
+  fallbackFiles: RemoteFile[];
   episodes: Array<{ episodeId: string; title: string; durationSec: number; remoteFileId: string; remoteFileName: string }>;
 }
 
@@ -710,6 +742,7 @@ interface PendingHandoutTask {
  * - Groups uncalibrated episodes by unique handout file ID (8x+ fewer downloads!)
  * - Downloads & parses each unique PDF/DOCX ONCE, uploads ONE shared `.kgq.json` via OpenList / Baidu PCS
  * - Auto-binds `questionBankRef` to every episode sharing that handout & flushes `store.json` in batches (zero local question bloat)
+ * - Supports automatic dynamic enqueue after pasting a new share link (`enqueueCourses`)
  * - Resumable & stoppable cleanly with live status polling.
  */
 export class WholeSiteCalibrator {
@@ -725,6 +758,8 @@ export class WholeSiteCalibrator {
   private currentCourseTitle?: string;
   private currentHandoutName?: string;
   private recentLogs: WholeSiteCalibrationLog[] = [];
+  private activeTasks: PendingHandoutTask[] = [];
+  private activeKeys = new Set<string>();
 
   constructor(
     private readonly store: JsonStore,
@@ -783,14 +818,19 @@ export class WholeSiteCalibrator {
     return this.getStatus();
   }
 
-  private buildTasks(options?: { force?: boolean; provider?: CloudProvider | 'all' }): PendingHandoutTask[] {
+  private buildTasks(options?: { force?: boolean; provider?: CloudProvider | 'all'; courseIds?: string[] }): PendingHandoutTask[] {
     const force = Boolean(options?.force);
     const providerFilter = options?.provider && options.provider !== 'all' ? options.provider : undefined;
+    const courseIdSet = options?.courseIds?.length ? new Set(options.courseIds) : undefined;
     const byKey = new Map<string, PendingHandoutTask>();
 
     // Prioritize pinned & visible top courses first so homepage courses finish in the first minute!
     const entries = [...this.store.data.catalog]
-      .filter(e => e.course.published !== false && (!providerFilter || e.source.provider === providerFilter))
+      .filter(e =>
+        e.course.published !== false &&
+        (!providerFilter || e.source.provider === providerFilter) &&
+        (!courseIdSet || courseIdSet.has(e.course.id)),
+      )
       .sort((a, b) => Number(Boolean(b.course.pinned)) - Number(Boolean(a.course.pinned)));
 
     const openlistEnabled = Boolean(this.adapters?.openlist?.enabled);
@@ -809,31 +849,46 @@ export class WholeSiteCalibrator {
         f => isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES),
       );
       if (!supportedPdfs.length) continue;
-      const fallbackPdf = supportedPdfs.find(f => !/答案|简版解析/.test(f.name)) ?? supportedPdfs[0];
+      // Prefer DOCX or non-answer PDFs as fallback candidates
+      const orderedFallbacks = [...supportedPdfs].sort((a, b) => {
+        const aDocx = a.name.toLowerCase().endsWith('.docx') ? 0 : 1;
+        const bDocx = b.name.toLowerCase().endsWith('.docx') ? 0 : 1;
+        if (aDocx !== bDocx) return aDocx - bDocx;
+        const aAns = /答案|简版解析/.test(a.name) ? 1 : 0;
+        const bAns = /答案|简版解析/.test(b.name) ? 1 : 0;
+        return aAns - bAns;
+      });
+      const fallbackPdf = orderedFallbacks[0];
 
       for (const ep of course.episodes) {
         if (!force && ((ep.questionBankRef && ep.questionBankRef.storage !== 'local') || ep.questions.length > 0)) {
           continue;
         }
-        let chosen: RemoteFile | undefined;
+        let matched: RemoteFile[] = [];
         if (ep.handoutFiles?.length) {
-          const matched = ep.handoutFiles
+          matched = ep.handoutFiles
             .map(h => catalog.find(f => f.id === h.id))
             .filter((f): f is RemoteFile => Boolean(f && isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES)));
-          chosen = matched.find(f => !/答案|简版解析/.test(f.name)) ?? matched[0];
         }
-        if (!chosen) chosen = fallbackPdf;
+        const chosen = matched.find(f => !/答案|简版解析/.test(f.name)) ?? matched[0] ?? fallbackPdf;
         if (!chosen) continue;
+
+        const alternates = [
+          ...matched.filter(f => f.id !== chosen.id),
+          ...orderedFallbacks.filter(f => f.id !== chosen.id && !matched.some(m => m.id === f.id)),
+        ].slice(0, 2);
 
         const groupKey = `${course.id}:${chosen.id}`;
         let task = byKey.get(groupKey);
         if (!task) {
           task = {
+            groupKey,
             courseId: course.id,
             courseTitle: course.title,
             subject: ep.subject,
             source: structuredClone(source),
             handoutFile: structuredClone(chosen),
+            fallbackFiles: alternates.map(f => structuredClone(f)),
             episodes: [],
           };
           byKey.set(groupKey, task);
@@ -851,15 +906,52 @@ export class WholeSiteCalibrator {
     return [...byKey.values()];
   }
 
+  /**
+   * Automatically enqueue newly imported or updated courses right after pasting a share link.
+   * Safe to call whether the calibrator is idle or already running.
+   */
+  enqueueCourses(courseIds: string[], reason = '新分享链接导入'): { queuedHandouts: number; queuedEpisodes: number } {
+    if (!courseIds.length || !this.adapters) return { queuedHandouts: 0, queuedEpisodes: 0 };
+    const tasks = this.buildTasks({ courseIds });
+    if (!tasks.length) return { queuedHandouts: 0, queuedEpisodes: 0 };
+
+    if (this.running && !this.stopRequested) {
+      const fresh = tasks.filter(t => !this.activeKeys.has(t.groupKey));
+      if (!fresh.length) return { queuedHandouts: 0, queuedEpisodes: 0 };
+      for (const t of fresh) {
+        this.activeKeys.add(t.groupKey);
+        this.activeTasks.push(t);
+      }
+      this.uniqueHandoutsTotal += fresh.length;
+      const eps = fresh.reduce((s, t) => s + t.episodes.length, 0);
+      this.log(`📌 ${reason}：已自动追加 ${fresh.length} 份讲义（覆盖 ${eps} 集）到后台校准队列`, true);
+      return { queuedHandouts: fresh.length, queuedEpisodes: eps };
+    }
+
+    this.launchQueue(tasks, `📌 ${reason}：自动启动后台校准，共 ${tasks.length} 份唯一讲义`);
+    return {
+      queuedHandouts: tasks.length,
+      queuedEpisodes: tasks.reduce((s, t) => s + t.episodes.length, 0),
+    };
+  }
+
   start(options?: { force?: boolean; provider?: CloudProvider | 'all' }): WholeSiteCalibrationStatus {
     if (this.running) return this.getStatus();
     if (!this.adapters) throw new ApiError(500, '网盘适配器未初始化');
 
     const tasks = this.buildTasks(options);
+    const totalTargetedEps = tasks.reduce((sum, t) => sum + t.episodes.length, 0);
+    this.launchQueue(tasks, `启动全站去重批量校准：共 ${tasks.length} 份唯一讲义，覆盖 ${totalTargetedEps} 集视频`);
+    return this.getStatus();
+  }
+
+  private launchQueue(tasks: PendingHandoutTask[], startMessage: string) {
     this.running = true;
     this.stopRequested = false;
     this.startedAt = new Date().toISOString();
     this.finishedAt = undefined;
+    this.activeTasks = [...tasks];
+    this.activeKeys = new Set(tasks.map(t => t.groupKey));
     this.uniqueHandoutsTotal = tasks.length;
     this.uniqueHandoutsProcessed = 0;
     this.uniqueHandoutsSucceeded = 0;
@@ -869,19 +961,16 @@ export class WholeSiteCalibrator {
     this.currentHandoutName = undefined;
     this.recentLogs = [];
 
-    const totalTargetedEps = tasks.reduce((sum, t) => sum + t.episodes.length, 0);
-    this.log(`启动全站去重批量校准：共 ${tasks.length} 份唯一讲义，覆盖 ${totalTargetedEps} 集视频`, true);
+    this.log(startMessage, true);
 
-    void this.runQueue(tasks).catch(err => {
+    void this.runQueue().catch(err => {
       this.log(`全站批量校准异常终止：${(err as Error).message}`, false);
       this.running = false;
       this.finishedAt = new Date().toISOString();
     });
-
-    return this.getStatus();
   }
 
-  private async runQueue(tasks: PendingHandoutTask[]) {
+  private async runQueue() {
     type PendingBind = {
       courseId: string;
       episodeIds: string[];
@@ -914,21 +1003,41 @@ export class WholeSiteCalibrator {
       });
     };
 
-    const concurrency = 2;
+    const concurrency = 4;
     let cursor = 0;
 
     const worker = async () => {
       while (!this.stopRequested) {
         const idx = cursor++;
-        if (idx >= tasks.length) break;
-        const task = tasks[idx];
+        if (idx >= this.activeTasks.length) break;
+        const task = this.activeTasks[idx];
         this.currentCourseTitle = task.courseTitle;
         this.currentHandoutName = task.handoutFile.name;
 
         try {
           const fakeEntry = { source: task.source } as CatalogEntry;
-          const { buffer } = await fetchHandoutBytes(fakeEntry, task.handoutFile, this.adapters!, this.cloudConfig);
-          const { pages, fullText } = await extractHandoutText(task.handoutFile.name, buffer);
+          const candidates = [task.handoutFile, ...task.fallbackFiles];
+          let chosenFile = task.handoutFile;
+          let pages: string[] = [];
+          let fullText = '';
+          let lastErr: Error | undefined;
+
+          for (const cand of candidates) {
+            try {
+              const { buffer } = await fetchHandoutBytes(fakeEntry, cand, this.adapters!, this.cloudConfig);
+              const extracted = await extractHandoutText(cand.name, buffer);
+              chosenFile = cand;
+              pages = extracted.pages;
+              fullText = extracted.fullText;
+              lastErr = undefined;
+              break;
+            } catch (err) {
+              lastErr = err as Error;
+              // Only try alternates when PDF is pure-image scan or unreadable
+              if (!(err instanceof ApiError && (err.status === 422 || err.status === 502))) break;
+            }
+          }
+          if (lastErr) throw lastErr;
 
           const avgDur = Math.round(
             task.episodes.reduce((s, e) => s + e.durationSec, 0) / Math.max(1, task.episodes.length),
@@ -937,18 +1046,18 @@ export class WholeSiteCalibrator {
           let materials: ShenlunMaterialPage[] | undefined;
           let parseMode: AutoCalibrateResult['parseMode'] = 'topic_cards';
 
-          const shenlunParsed = parseShenlunHandout(fullText, task.courseTitle, task.handoutFile.name, avgDur);
+          const shenlunParsed = parseShenlunHandout(fullText, task.courseTitle, chosenFile.name, avgDur);
           if (shenlunParsed && (task.subject === 'shenlun' || shenlunParsed.materials.length >= 2)) {
             questions = shenlunParsed.questions;
             materials = shenlunParsed.materials;
             parseMode = 'shenlun_paper';
           } else {
-            const mcqs = parseMultipleChoiceQuestions(fullText, task.courseTitle, task.handoutFile.name, avgDur);
+            const mcqs = parseMultipleChoiceQuestions(fullText, task.courseTitle, chosenFile.name, avgDur);
             if (mcqs.length >= 2) {
               questions = mcqs;
               parseMode = 'xingce_mcq';
             } else {
-              questions = parseTopicCards(pages, fullText, task.courseTitle, task.handoutFile.name, avgDur);
+              questions = parseTopicCards(pages, fullText, task.courseTitle, chosenFile.name, avgDur);
               parseMode = 'topic_cards';
             }
           }
@@ -962,12 +1071,12 @@ export class WholeSiteCalibrator {
           const cloudPayload: CloudQuestionBankFile = {
             schema: 'kaogong-questions/v1',
             courseId: task.courseId,
-            episodeId: `handout-${task.handoutFile.id}`,
-            episodeTitle: `${task.courseTitle} · ${task.handoutFile.name}`,
+            episodeId: `handout-${chosenFile.id}`,
+            episodeTitle: `${task.courseTitle} · ${chosenFile.name}`,
             remoteFileId: firstEp.remoteFileId,
             remoteFileName: firstEp.remoteFileName,
             durationSec: avgDur,
-            sourceHandoutName: task.handoutFile.name,
+            sourceHandoutName: chosenFile.name,
             parseMode,
             generatedAt: now,
             questions,
@@ -983,16 +1092,16 @@ export class WholeSiteCalibrator {
             courseId: task.courseId,
             episodeIds: task.episodes.map(e => e.episodeId),
             ref,
-            handoutFileName: task.handoutFile.name,
+            handoutFileName: chosenFile.name,
           });
           this.uniqueHandoutsSucceeded++;
           this.episodesNewlyBound += task.episodes.length;
           this.log(
-            `✅ ${task.courseTitle}：《${task.handoutFile.name}》→ ${questions.length} 题已上传至 ${ref.storage === 'openlist' ? 'OpenList' : '百度网盘'}，自动绑定 ${task.episodes.length} 集`,
+            `✅ ${task.courseTitle}：《${chosenFile.name}》→ ${questions.length} 题已上传至 ${ref.storage === 'openlist' ? 'OpenList' : '百度网盘'}，自动绑定 ${task.episodes.length} 集`,
             true,
           );
 
-          if (pendingBinds.length >= 10) {
+          if (pendingBinds.length >= 5) {
             await flushBinds();
           }
         } catch (err) {
@@ -1003,12 +1112,12 @@ export class WholeSiteCalibrator {
         }
 
         // Gentle pacing to respect cloud API rate limits
-        await new Promise(r => setTimeout(r, 250));
+        await new Promise(r => setTimeout(r, 150));
       }
     };
 
     try {
-      await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, tasks.length)) }, () => worker()));
+      await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, this.activeTasks.length)) }, () => worker()));
       await flushBinds();
       this.log(
         this.stopRequested
@@ -1021,6 +1130,8 @@ export class WholeSiteCalibrator {
       this.stopRequested = false;
       this.currentCourseTitle = undefined;
       this.currentHandoutName = undefined;
+      this.activeTasks = [];
+      this.activeKeys.clear();
       this.finishedAt = new Date().toISOString();
     }
   }

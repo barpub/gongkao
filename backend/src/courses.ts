@@ -966,6 +966,7 @@ export function courseRoutes(
     res.json({ ok: true, checked: details.length, valid, invalid, details });
   });
   const smartImporter = providedSmartImporter ?? (adapters ? new SmartShareImporter(store, adapters, hub, cloudConfig) : undefined);
+  smartImporter?.setOnCoursesReady((courseIds, reason) => wholeSiteCalibrator.enqueueCourses(courseIds, reason));
 
   router.get('/admin/daily-sync/status', (_req, res) => {
     res.json({ dailySync: watcher.getDailySyncStatus() });

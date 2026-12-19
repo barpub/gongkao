@@ -453,6 +453,10 @@ async function runPool<T>(items: T[], concurrency: number, worker: (item: T) => 
 
 export class SmartShareImporter {
   private readonly jobs = new Map<string, SmartImportJob>();
+  private onCoursesReady?: (
+    courseIds: string[],
+    reason: string,
+  ) => { queuedHandouts: number; queuedEpisodes: number } | void;
 
   constructor(
     private readonly store: JsonStore,
@@ -460,6 +464,15 @@ export class SmartShareImporter {
     private readonly hub: SseHub,
     private readonly cloudConfig?: RuntimeCloudConfig,
   ) {}
+
+  setOnCoursesReady(
+    handler: (
+      courseIds: string[],
+      reason: string,
+    ) => { queuedHandouts: number; queuedEpisodes: number } | void,
+  ) {
+    this.onCoursesReady = handler;
+  }
 
   getJob(jobId: string): SmartImportJob {
     const job = this.jobs.get(jobId);
@@ -942,6 +955,7 @@ export class SmartShareImporter {
     let changedCount = 0;
     let newPapersCount = 0;
     let updatedPapersCount = 0;
+    const affectedCourseIds = new Set<string>();
     await this.store.update(db => {
       const existingById = new Map(db.catalog.map((e, idx) => [e.course.id, idx]));
       const existingByPath = new Map(
@@ -952,6 +966,7 @@ export class SmartShareImporter {
         const idx = existingById.get(courseId) ?? existingByPath.get(pathKey);
         if (idx !== undefined) {
           const prev = db.catalog[idx];
+          affectedCourseIds.add(prev.course.id);
           const isChanged = prev.source.fingerprint !== entry.source.fingerprint
             || prev.course.episodes.length !== entry.course.episodes.length
             || (prev.handoutCatalog?.length ?? 0) !== (entry.handoutCatalog?.length ?? 0);
@@ -966,6 +981,7 @@ export class SmartShareImporter {
             const old = prevByFile.get(ep.remoteFileId);
             if (old) {
               ep.id = old.id;
+              if (old.questionBankRef) ep.questionBankRef = old.questionBankRef;
               if (old.questions.length > 0) ep.questions = old.questions;
               if (old.materials) ep.materials = old.materials;
               if (old.parseStatus === 'done') {
@@ -985,6 +1001,7 @@ export class SmartShareImporter {
           changedCount += 1;
         } else {
           db.catalog.unshift(entry);
+          affectedCourseIds.add(entry.course.id);
           newCount += 1;
           changedCount += 1;
         }
@@ -1021,6 +1038,15 @@ export class SmartShareImporter {
       }
     });
 
+    const autoCal =
+      affectedCourseIds.size > 0
+        ? this.onCoursesReady?.([...affectedCourseIds], `分享链接自动导入（${parsed.provider}）`)
+        : undefined;
+    const calSuffix =
+      autoCal && autoCal.queuedHandouts > 0
+        ? `；已自动启动后台题库校准（${autoCal.queuedHandouts} 份讲义 / ${autoCal.queuedEpisodes} 集）`
+        : '';
+
     job.importedCourses = newCount;
     job.updatedCourses = updatedCount;
     job.importedEpisodes = totalEpisodes;
@@ -1034,8 +1060,8 @@ export class SmartShareImporter {
       ? `；另归入真题区 ${builtPapers.length} 组（共 ${totalPaperFiles} 份文档）`
       : '';
     job.phase = changedCount > 0
-      ? `同步完成！新增 ${newCount} 门、更新 ${updatedCount} 门视频课（${totalEpisodes} 集，${totalMatchedEpisodes} 集已对应讲义）${paperSuffix}`
-      : `检测完成：全部 ${results.length} 门视频课与 ${builtPapers.length} 组真题资料均已是最新`;
+      ? `同步完成！新增 ${newCount} 门、更新 ${updatedCount} 门视频课（${totalEpisodes} 集，${totalMatchedEpisodes} 集已对应讲义）${paperSuffix}${calSuffix}`
+      : `检测完成：全部 ${results.length} 门视频课与 ${builtPapers.length} 组真题资料均已是最新${calSuffix}`;
     job.finishedAt = now;
 
     const first = builtEntries[0]?.entry;

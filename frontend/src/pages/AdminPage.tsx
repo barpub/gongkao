@@ -2805,10 +2805,10 @@ export const AdminPage: React.FC = () => {
               <div>
                 <div className="font-bold text-base text-[#18191C] inline-flex items-center gap-2">
                   <Link2 className="w-4 h-4 text-[#00AEEC]" />
-                  只需粘贴分享链接或整段分享文案 · 一键自动识别分支与讲义
+                  只需粘贴分享链接或整段分享文案 · 一键自动识别分支、对应讲义并校准题目
                 </div>
                 <p className="text-[#61666D] mt-0.5">
-                  直接粘贴百度 / 夸克 / UC / 阿里云盘 / 123云盘的分享文案（含提取码），系统自动提取链接、递归扫描全部机构/考季/科目分支，并将目录内 PDF/Word 讲义自动对应到每一集视频。
+                  直接粘贴百度 / 夸克 / UC / 阿里云盘 / 123云盘的分享文案（含提取码），系统自动递归扫描分支与 PDF/Word 讲义，并在导入完成后自动于后台识别讲义题目、上传云端题库（.kgq.json）并绑定到每一集视频。
                 </p>
               </div>
             </div>
