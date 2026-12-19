@@ -286,7 +286,18 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
     throw new ApiError(502, '夸克云端转码预载超时，请稍后重试');
   }
 
-  private async requestPlayM3u8(fid: string, qualityOverride?: BaiduM3u8Quality): Promise<M3u8Playlist | null> {
+  private hasRealQuarkSession(): boolean {
+    const ck = this.currentCookie();
+    return /__pus=|__puus=/.test(ck);
+  }
+
+  private async fetchPlayList(fid: string): Promise<{
+    code?: number;
+    list: Array<{
+      resolution?: string;
+      video_info?: { url?: string; format?: string; success?: boolean };
+    }>;
+  }> {
     const res = await fetch(`${QUARK_PC_API}/1/clouddrive/file/v2/play?pr=ucpro&fr=pc`, {
       method: 'POST',
       headers: this.quarkHeaders(),
@@ -302,14 +313,24 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
       data?: {
         video_list?: Array<{
           resolution?: string;
-          video_info?: { url?: string; success?: boolean };
+          video_info?: { url?: string; format?: string; success?: boolean };
         }>;
       };
     };
-    if (json.code !== 0 || !json.data?.video_list?.length) return null;
+    return {
+      code: json.code,
+      list: (json.data?.video_list || []).filter(v => v.video_info?.url && v.video_info?.success !== false),
+    };
+  }
 
-    const valid = json.data.video_list.filter(v => v.video_info?.url && v.video_info?.success !== false);
-    if (!valid.length) return null;
+  private async requestPlayM3u8(
+    fid: string,
+    qualityOverride?: BaiduM3u8Quality,
+  ): Promise<{ playlist?: M3u8Playlist; existsInOwnDrive: boolean }> {
+    const { code, list } = await this.fetchPlayList(fid);
+    const existsInOwnDrive = code === 0;
+    const m3u8Items = list.filter(v => v.video_info?.format === 'm3u8');
+    if (!m3u8Items.length) return { existsInOwnDrive };
 
     const q = qualityOverride ?? this.runtimeConfig?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
     const prefOrder =
@@ -319,9 +340,9 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
           ? ['normal', 'low', 'high', 'super']
           : ['low', 'normal', 'high', 'super'];
 
-    let picked = valid[0];
+    let picked = m3u8Items[0];
     for (const r of prefOrder) {
-      const hit = valid.find(v => v.resolution === r);
+      const hit = m3u8Items.find(v => v.resolution === r);
       if (hit) {
         picked = hit;
         break;
@@ -335,58 +356,113 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
         Referer: this.referer,
         Cookie: this.currentCookie(),
       },
-      signal: AbortSignal.timeout(12_000),
+      signal: AbortSignal.timeout(20_000),
     });
     const text = await plRes.text();
-    if (!plRes.ok || !text.trimStart().startsWith('#EXTM3U')) return null;
+    if (!plRes.ok || !text.trimStart().startsWith('#EXTM3U')) return { existsInOwnDrive };
 
     return {
-      playlist: text,
-      baseUrl: m3u8Url,
+      existsInOwnDrive,
+      playlist: {
+        playlist: text,
+        baseUrl: m3u8Url,
+        referer: this.referer,
+        cookie: this.currentCookie(),
+      },
+    };
+  }
+
+  private async requestPlayMp4(fid: string): Promise<StreamTarget | null> {
+    const { code, list } = await this.fetchPlayList(fid);
+    if (code !== 0) return null;
+    const mp4Items = list.filter(v => v.video_info?.format !== 'm3u8');
+    if (!mp4Items.length) return null;
+    const prefOrder = ['normal', 'low', 'high', 'super'];
+    let picked = mp4Items[0];
+    for (const r of prefOrder) {
+      const hit = mp4Items.find(v => v.resolution === r);
+      if (hit) {
+        picked = hit;
+        break;
+      }
+    }
+    return {
+      url: picked.video_info!.url!,
       referer: this.referer,
       cookie: this.currentCookie(),
     };
+  }
+
+  private async requestOwnDownloadUrl(fid: string): Promise<StreamTarget | null> {
+    const dlRes = await fetch(`${QUARK_PC_API}/1/clouddrive/file/download?pr=ucpro&fr=pc`, {
+      method: 'POST',
+      headers: this.quarkHeaders(),
+      body: JSON.stringify({ fids: [fid] }),
+      signal: AbortSignal.timeout(12_000),
+    });
+    const dlJson = (await dlRes.json().catch(() => ({}))) as {
+      code?: number;
+      data?: Array<{ download_url?: string }>;
+    };
+    const dlUrl = dlJson.code === 0 ? dlJson.data?.[0]?.download_url : undefined;
+    if (!dlUrl) return null;
+    return { url: dlUrl, referer: this.referer, cookie: this.currentCookie() };
   }
 
   async resolveM3u8(source: SourceConfig, file: RemoteFile, qualityOverride?: BaiduM3u8Quality): Promise<M3u8Playlist> {
     if (!this.currentCookie()) {
       throw new ApiError(401, '尚未配置站端夸克网盘 Cookie，请在管理后台扫码登录夸克网盘');
     }
-    // 1. Try direct own-drive play first (instant if share belongs to logged-in Quark account)
-    const direct = await this.requestPlayM3u8(file.id, qualityOverride).catch(() => null);
-    if (direct) {
+    // 1. Try direct own-drive play first (instant for owner's own Quark shares)
+    const direct = await this.requestPlayM3u8(file.id, qualityOverride).catch(() => ({
+      existsInOwnDrive: false,
+      playlist: undefined,
+    }));
+    if (direct.playlist) {
       this.runtimeConfig?.clearAuthError();
-      return direct;
+      return direct.playlist;
     }
-    // 2. Auto-save single video pointer to hidden temp folder & request multi-resolution M3U8
+    // If file is already in user's own drive but has no M3U8 (only native MP4), let StreamProxy fall through to native MP4 Range playback!
+    if (direct.existsInOwnDrive) {
+      throw new ApiError(502, '该夸克视频仅提供原生 MP4 流，自动切换原生流播放');
+    }
+    // 2. Third-party share: save pointer to temp folder & request M3U8
     const ownFid = await this.ensureOwnDriveFid(source, file);
     const saved = await this.requestPlayM3u8(ownFid, qualityOverride);
-    if (saved) {
+    if (saved.playlist) {
       this.runtimeConfig?.clearAuthError();
-      return saved;
+      return saved.playlist;
     }
     throw new ApiError(502, '夸克网盘暂未返回该视频的 M3U8 转码流');
   }
 
   async resolveStreamUrl(source: SourceConfig, file: RemoteFile): Promise<StreamTarget> {
+    // Fast own-drive path for real Quark sessions (handles both 800MB+ MP4 via v2/play and PDF handouts via file/download)
+    if (this.hasRealQuarkSession()) {
+      const isVideo = /\.(mp4|m4v|webm|mov|mkv|flv|ts|avi|wmv)$/i.test(file.name);
+      if (isVideo) {
+        const mp4 = await this.requestPlayMp4(file.id).catch(() => null);
+        if (mp4) return mp4;
+      } else {
+        const directDl = await this.requestOwnDownloadUrl(file.id).catch(() => null);
+        if (directDl) return directDl;
+      }
+    }
+
     try {
       return await super.resolveStreamUrl(source, file);
     } catch (err) {
-      if (!this.currentCookie()) throw err;
-      // Fallback for third-party Quark shares & PDF handouts: save to temp folder and fetch signed download_url
+      if (!this.hasRealQuarkSession()) throw err;
+      // Fallback for third-party Quark shares: save pointer to temp folder then play MP4 or download PDF
       const ownFid = await this.ensureOwnDriveFid(source, file);
-      const dlRes = await fetch(`${QUARK_PC_API}/1/clouddrive/file/download?pr=ucpro&fr=pc`, {
-        method: 'POST',
-        headers: this.quarkHeaders(),
-        body: JSON.stringify({ fids: [ownFid] }),
-        signal: AbortSignal.timeout(12_000),
-      });
-      const dlJson = (await dlRes.json().catch(() => ({}))) as {
-        data?: Array<{ download_url?: string }>;
-      };
-      const dlUrl = dlJson.data?.[0]?.download_url;
-      if (!dlUrl) throw err;
-      return { url: dlUrl, referer: this.referer, cookie: this.currentCookie() };
+      const isVideo = /\.(mp4|m4v|webm|mov|mkv|flv|ts|avi|wmv)$/i.test(file.name);
+      if (isVideo) {
+        const mp4 = await this.requestPlayMp4(ownFid).catch(() => null);
+        if (mp4) return mp4;
+      }
+      const dl = await this.requestOwnDownloadUrl(ownFid).catch(() => null);
+      if (dl) return dl;
+      throw err;
     }
   }
 }
