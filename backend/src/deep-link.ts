@@ -112,7 +112,7 @@ export class DeepLinkResolver {
         Origin: 'https://pan.quark.cn',
       },
       body: JSON.stringify({ pwd_id: shareId, passcode }),
-      signal: AbortSignal.timeout(4_500),
+      signal: AbortSignal.timeout(12_000),
     });
     const json = (await res.json().catch(() => ({}))) as { data?: { stoken?: string } };
     const stoken = json.data?.stoken;
@@ -164,7 +164,7 @@ export class DeepLinkResolver {
         const url = `${QUARK_PUBLIC_API}/1/clouddrive/share/sharepage/detail?pr=ucpro&fr=pc&pwd_id=${encodeURIComponent(shareId)}&stoken=${encodeURIComponent(stoken)}&pdir_fid=${encodeURIComponent(pdirFid)}&_page=${page}&_size=200&_fetch_total=1&_sort=file_type:asc,file_name:asc&force=0`;
         const res = await fetch(url, {
           headers: { 'User-Agent': browserAgent, Referer: 'https://pan.quark.cn/' },
-          signal: AbortSignal.timeout(4_500),
+          signal: AbortSignal.timeout(12_000),
         });
         const json = (await res.json().catch(() => ({}))) as {
           data?: { list?: Array<{ fid?: string; file_name?: string; dir?: boolean; file_type?: number }> };
@@ -210,7 +210,7 @@ export class DeepLinkResolver {
       const guestRes = await fetch(referer, {
         headers: { 'User-Agent': browserAgent },
         redirect: 'manual',
-        signal: AbortSignal.timeout(4_500),
+        signal: AbortSignal.timeout(12_000),
       });
       await guestRes.body?.cancel();
       const setCookies = typeof guestRes.headers.getSetCookie === 'function' ? guestRes.headers.getSetCookie() : [];
@@ -229,7 +229,7 @@ export class DeepLinkResolver {
             Cookie: cookie,
           },
           body: `pwd=${encodeURIComponent(passcode)}&vcode=&vcode_str=`,
-          signal: AbortSignal.timeout(4_500),
+          signal: AbortSignal.timeout(12_000),
         },
       );
       const vJson = (await vRes.json().catch(() => ({}))) as { errno?: number; randsk?: string };
@@ -241,7 +241,7 @@ export class DeepLinkResolver {
 
     const pageRes = await fetch(referer, {
       headers: { 'User-Agent': browserAgent, Referer: referer, Cookie: cookie },
-      signal: AbortSignal.timeout(4_500),
+      signal: AbortSignal.timeout(12_000),
     });
     const html = await pageRes.text();
     const uk =
@@ -254,7 +254,7 @@ export class DeepLinkResolver {
       `${origin}/share/list?web=1&clienttype=0&app_id=250528&channel=chunlei&root=1&uk=${encodeURIComponent(uk)}&shareid=${encodeURIComponent(shareid)}&page=1&num=100`,
       {
         headers: { 'User-Agent': browserAgent, Referer: referer, Cookie: cookie },
-        signal: AbortSignal.timeout(4_500),
+        signal: AbortSignal.timeout(12_000),
       },
     );
     const listJson = (await listRes.json().catch(() => ({}))) as {

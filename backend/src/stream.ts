@@ -615,9 +615,18 @@ export class StreamProxy {
     const canM3u8 = !demo && Boolean(adapter.canM3u8?.(source));
     const openlistEnabled = Boolean(this.adapters.openlist?.enabled);
     const videoDir = folderOfFilePath(file.fullPath) || source.folderPath;
-    const shareDeepUrl = !demo && this.deepLinks
-      ? await this.deepLinks.resolve(source, videoDir, file, 2_500)
-      : buildProviderDeepLink(source, file) || source.shareUrl;
+    let shareDeepUrl = buildProviderDeepLink(source, file) || source.shareUrl;
+    if (!demo && this.deepLinks && videoDir && (source.provider === 'quark' || source.provider === 'baidu')) {
+      const openFallback = `/api/transfers/open-folder?sourceId=${encodeURIComponent(source.id)}&dir=${encodeURIComponent(videoDir)}`;
+      const fastResolved = await this.deepLinks.resolve(source, videoDir, file, 1_500);
+      // If cold cache timed out before 1.5s, point "转存本集视频" to 302 open-folder so it still lands in the exact subfolder!
+      const isUnresolvedQuark = source.provider === 'quark' && !fastResolved.includes('#/list/share/');
+      const isUnresolvedBaidu =
+        source.provider === 'baidu' &&
+        Boolean(this.cloudConfig?.baiduCookie || this.cloudConfig?.baiduPublicList) &&
+        !fastResolved.includes('sharelink');
+      shareDeepUrl = isUnresolvedQuark || isUnresolvedBaidu ? openFallback : fastResolved;
+    }
     const handoutDir = episode.handoutFiles?.[0]?.folderPath;
     if (!demo && this.deepLinks && handoutDir && handoutDir !== videoDir) {
       void this.deepLinks.resolve(source, handoutDir);
