@@ -21,7 +21,7 @@ WORKDIR /app
 ARG GITHUB_MIRROR=""
 
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends ca-certificates curl fonts-wqy-zenhei \
+  && apt-get install -y --no-install-recommends ca-certificates curl fonts-wqy-zenhei poppler-utils tesseract-ocr tesseract-ocr-chi-sim \
   && rm -rf /var/lib/apt/lists/*
 
 COPY backend/package*.json /app/backend/

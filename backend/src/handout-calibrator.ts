@@ -1,3 +1,9 @@
+import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
 import JSZip from 'jszip';
 import { extractText } from 'unpdf';
 import type { Adapters } from './adapters/index.js';
@@ -48,8 +54,71 @@ async function getBaiduNetdiskCookie(rawCookie: string): Promise<string> {
   return rawCookie;
 }
 
+const execFileAsync = promisify(execFile);
+let ocrToolsAvailable: boolean | null = null;
+
+async function hasOcrTools(): Promise<boolean> {
+  if (ocrToolsAvailable !== null) return ocrToolsAvailable;
+  try {
+    await Promise.all([
+      execFileAsync('pdftoppm', ['-v'], { timeout: 5_000 }),
+      execFileAsync('tesseract', ['--version'], { timeout: 5_000 }),
+    ]);
+    ocrToolsAvailable = true;
+  } catch {
+    ocrToolsAvailable = false;
+  }
+  return ocrToolsAvailable;
+}
+
+async function ocrScannedPdf(buffer: Buffer): Promise<{ pages: string[]; fullText: string } | null> {
+  if (!(await hasOcrTools())) return null;
+  const workDir = await mkdtemp(join(tmpdir(), `kg-ocr-${randomUUID().slice(0, 8)}-`));
+  try {
+    const pdfPath = join(workDir, 'input.pdf');
+    await writeFile(pdfPath, buffer);
+    // Render up to first 12 pages at 150 DPI (crisp Chinese exam text while staying fast)
+    await execFileAsync('pdftoppm', ['-png', '-r', '150', '-f', '1', '-l', '12', pdfPath, join(workDir, 'page')], {
+      timeout: 30_000,
+    });
+    const pngs = (await readdir(workDir))
+      .filter(f => /^page-\d+\.png$/i.test(f))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    if (!pngs.length) return null;
+
+    const results: string[] = new Array(pngs.length).fill('');
+    let idx = 0;
+    const ocrWorker = async () => {
+      while (idx < pngs.length) {
+        const i = idx++;
+        try {
+          const { stdout } = await execFileAsync(
+            'tesseract',
+            [join(workDir, pngs[i]), 'stdout', '-l', 'chi_sim+eng', '--psm', '6'],
+            { timeout: 25_000, maxBuffer: 8 * 1024 * 1024 },
+          );
+          // Tesseract inserts spaces between adjacent Chinese characters — collapse them so regexes match cleanly
+          results[i] = stdout
+            .replace(/\r/g, '')
+            .replace(/([\u4e00-\u9fa5，。、；：？！（）【】《》“”‘’])\s+(?=[\u4e00-\u9fa5，。、；：？！（）【】《》“”‘’])/g, '$1')
+            .trim();
+        } catch {
+          // Skip individual page OCR failure and keep other pages
+        }
+      }
+    };
+    await Promise.all([ocrWorker(), ocrWorker()]);
+
+    const pages = results.filter(Boolean);
+    const fullText = pages.join('\n\n').trim();
+    return fullText.length >= 40 ? { pages, fullText } : null;
+  } finally {
+    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 function isSupportedHandoutName(name: string): boolean {
-  return /\.(pdf|docx)$/i.test(name) && !/勘误|答题卡|激活链接/.test(name);
+  return /\.(pdf|docx|pptx)$/i.test(name) && !/勘误|答题卡|激活链接/.test(name);
 }
 
 function pickBestHandoutFile(db: Database, entry: CatalogEntry, episode: Episode): RemoteFile | undefined {
@@ -266,6 +335,34 @@ async function extractHandoutText(fileName: string, buffer: Buffer): Promise<{ p
     return { pages: [text], fullText: text };
   }
 
+  if (lower.endsWith('.pptx')) {
+    const zip = await JSZip.loadAsync(buffer);
+    const slideFiles = Object.keys(zip.files)
+      .filter(k => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
+      .sort((a, b) => a.localeCompare(b, 'en', { numeric: true }));
+    if (!slideFiles.length) throw new ApiError(422, 'PPTX 讲义缺少幻灯片内容');
+    const pages: string[] = [];
+    for (const sf of slideFiles) {
+      const xml = await zip.file(sf)?.async('string');
+      if (!xml) continue;
+      const runs = [...xml.matchAll(/<a:t[^>]*>([\s\S]*?)<\/a:t>/g)]
+        .map(m =>
+          m[1]
+            .replace(/&amp;/g, '&')
+            .replace(/&lt;/g, '<')
+            .replace(/&gt;/g, '>')
+            .replace(/&quot;/g, '"')
+            .trim(),
+        )
+        .filter(Boolean);
+      const slideText = runs.join('\n').trim();
+      if (slideText) pages.push(slideText);
+    }
+    const fullText = pages.join('\n\n').trim();
+    if (fullText.length < 20) throw new ApiError(422, 'PPTX 讲义为纯图片，无法提取文字');
+    return { pages, fullText };
+  }
+
   // Verify PDF magic header before handing to PDF.js
   const head = buffer.subarray(0, 1024).toString('latin1');
   if (!head.includes('%PDF-')) {
@@ -277,6 +374,9 @@ async function extractHandoutText(fileName: string, buffer: Buffer): Promise<{ p
     .filter(Boolean);
   const fullText = pages.join('\n\n').trim();
   if (fullText.length < 40) {
+    // Scanned image-only PDF: automatically run local Chinese+English OCR (pdftoppm + tesseract)
+    const ocrResult = await ocrScannedPdf(buffer).catch(() => null);
+    if (ocrResult) return ocrResult;
     throw new ApiError(422, '该 PDF 为纯图片扫描版，暂无法直接提取文字（可点击「转存讲义」查看原件）');
   }
   return { pages, fullText };
