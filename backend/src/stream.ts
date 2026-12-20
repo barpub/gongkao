@@ -47,11 +47,13 @@ const segPrefetchAhead = 8;
 const segMaxPrefetchConcurrent = 6;
 const segMaxSingleBytes = 6 * 1024 * 1024;
 const dnsCacheTtlMs = 60_000;
+const goodIpTtlMs = 5 * 60_000;
 const deny = () => new ApiError(403, '禁止访问未授权的播放地址');
 
 const hlsHttpsAgent = new https.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 24, maxFreeSockets: 12 });
 const hlsHttpAgent = new http.Agent({ keepAlive: true, keepAliveMsecs: 30_000, maxSockets: 24, maxFreeSockets: 12 });
-const dnsCache = new Map<string, { address: string; family: number; expiresAt: number }>();
+const dnsCache = new Map<string, { addresses: Array<{ address: string; family: number }>; expiresAt: number }>();
+const goodIpCache = new Map<string, { address: string; family: number; expiresAt: number }>();
 
 function fileVersion(entry: CatalogEntry, file: RemoteFile) {
   return sha256(`${entry.source.provider}|${entry.source.shareUrl}|${file.id}|${file.size}|${file.modifiedAt}`).slice(0, 16);
@@ -77,44 +79,55 @@ function publicIp(address: string) {
   return ip.kind() === 'ipv4' || ip.match(ipaddr.IPv6.parse('2000::'), 3);
 }
 
-async function resolvePublic(hostname: string, useCache = false) {
+async function resolvePublicAll(hostname: string, useCache = false): Promise<Array<{ address: string; family: number }>> {
   const host = hostname.replace(/^\[|\]$/g, '');
   const family = isIP(host);
   if (!family && useCache) {
     const cached = dnsCache.get(host);
     if (cached && cached.expiresAt > Date.now()) {
-      return { address: cached.address, family: cached.family };
+      return cached.addresses;
     }
   }
   const addresses = family ? [{ address: host, family }] : await dns.lookup(host, { all: true });
-  // Reject mixed public/private answers too. The exact approved address is pinned below.
+  // Reject mixed public/private answers too. The exact approved addresses are pinned below.
   if (!addresses.length || addresses.some(result => !publicIp(result.address))) throw deny();
-  const picked = addresses.find(result => result.family === 4) ?? addresses[0];
+  const ipv4 = addresses.filter(result => result.family === 4);
+  const ordered = ipv4.length ? [...ipv4, ...addresses.filter(r => r.family !== 4)] : addresses;
   if (!family && useCache) {
     if (dnsCache.size > 128) dnsCache.delete(dnsCache.keys().next().value!);
-    dnsCache.set(host, { address: picked.address, family: picked.family, expiresAt: Date.now() + dnsCacheTtlMs });
+    dnsCache.set(host, { addresses: ordered, expiresAt: Date.now() + dnsCacheTtlMs });
   }
-  return picked;
+  return ordered;
 }
 
-async function upstreamRequest(
+function singleUpstreamRequest(
   url: URL,
   method: string,
   headers: http.OutgoingHttpHeaders,
   signal: AbortSignal,
-  keepAlive = false,
+  cand: { address: string; family: number },
+  keepAlive: boolean,
+  connectTimeoutMs: number,
 ) {
-  const { address, family } = await resolvePublic(url.hostname, keepAlive);
-  signal.throwIfAborted();
   const transport = url.protocol === 'https:' ? https : http;
   const agent = keepAlive ? (url.protocol === 'https:' ? hlsHttpsAgent : hlsHttpAgent) : false;
   return new Promise<IncomingMessage>((resolve, reject) => {
     // Keep the original hostname for TLS and Host, but connect only to the checked IP.
     const request = transport.request(url, {
-      method, agent, headers, signal, family,
-      lookup: (_host, _options, callback) => callback(null, address, family),
+      method,
+      agent,
+      headers,
+      signal,
+      family: cand.family,
+      lookup: (_host, opts, callback) => {
+        if (opts && typeof opts === 'object' && opts.all) {
+          (callback as unknown as (err: null, addrs: Array<{ address: string; family: number }>) => void)(null, [cand]);
+        } else {
+          callback(null, cand.address, cand.family);
+        }
+      },
     });
-    const deadline = setTimeout(() => request.destroy(new Error('网盘连接超时')), 15_000).unref();
+    const deadline = setTimeout(() => request.destroy(new Error('网盘连接超时')), connectTimeoutMs).unref();
     request.once('close', () => clearTimeout(deadline));
     request.once('response', response => {
       clearTimeout(deadline);
@@ -125,6 +138,55 @@ async function upstreamRequest(
     request.setTimeout(30_000, () => request.destroy(new Error('网盘读取超时')));
     request.end();
   });
+}
+
+async function upstreamRequest(
+  url: URL,
+  method: string,
+  headers: http.OutgoingHttpHeaders,
+  signal: AbortSignal,
+  keepAlive = false,
+) {
+  const resolved = await resolvePublicAll(url.hostname, keepAlive);
+  signal.throwIfAborted();
+  const hostKey = url.hostname.toLowerCase();
+  const candidates: Array<{ address: string; family: number }> = [];
+  const seen = new Set<string>();
+  const addCand = (c: { address: string; family: number }) => {
+    if (!seen.has(c.address)) {
+      seen.add(c.address);
+      candidates.push(c);
+    }
+  };
+  // Prefer a recently proven-healthy public IP for this exact CDN host (after fresh SSRF DNS check passed above!)
+  const good = goodIpCache.get(hostKey);
+  if (good && good.expiresAt > Date.now() && publicIp(good.address)) {
+    addCand({ address: good.address, family: good.family });
+  }
+  for (const r of resolved) addCand(r);
+
+  const maxAttempts = Math.min(candidates.length, 3);
+  let lastErr: unknown;
+  for (let i = 0; i < maxAttempts; i++) {
+    signal.throwIfAborted();
+    const cand = candidates[i];
+    const hasMore = i + 1 < maxAttempts;
+    // Fail fast (4.5s) on blackholed international CDN edge IPs when fallback IPs exist
+    const timeoutMs = hasMore ? 4_500 : 15_000;
+    try {
+      const response = await singleUpstreamRequest(url, method, headers, signal, cand, keepAlive, timeoutMs);
+      if (!isIP(hostKey)) {
+        if (goodIpCache.size > 128) goodIpCache.delete(goodIpCache.keys().next().value!);
+        goodIpCache.set(hostKey, { address: cand.address, family: cand.family, expiresAt: Date.now() + goodIpTtlMs });
+      }
+      return response;
+    } catch (err) {
+      lastErr = err;
+      if (goodIpCache.get(hostKey)?.address === cand.address) goodIpCache.delete(hostKey);
+      if (signal.aborted || !hasMore) throw err;
+    }
+  }
+  throw lastErr;
 }
 
 async function openStream(
@@ -933,7 +995,14 @@ export class StreamProxy {
     let upstream: IncomingMessage | undefined;
     try {
       const target = await this.link(entry, file);
-      upstream = await openStream(target, req, controller.signal, this.allow);
+      try {
+        upstream = await openStream(target, req, controller.signal, this.allow);
+      } catch (err) {
+        if (controller.signal.aborted || err instanceof ApiError) throw err;
+        // Transient CDN edge timeout/reset (e.g. blackholed overseas edge IP): retry once with a fresh upstream link
+        const fresh = await this.link(entry, file, target);
+        upstream = await openStream(fresh, req, controller.signal, this.allow);
+      }
       if ([401, 403, 410, 412].includes(upstream.statusCode ?? 0)) {
         upstream.destroy();
         const fresh = await this.link(entry, file, target);
