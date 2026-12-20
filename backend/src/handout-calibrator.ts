@@ -77,8 +77,8 @@ async function ocrScannedPdf(buffer: Buffer): Promise<{ pages: string[]; fullTex
   try {
     const pdfPath = join(workDir, 'input.pdf');
     await writeFile(pdfPath, buffer);
-    // Render up to first 12 pages at 150 DPI (crisp Chinese exam text while staying fast)
-    await execFileAsync('pdftoppm', ['-png', '-r', '150', '-f', '1', '-l', '12', pdfPath, join(workDir, 'page')], {
+    // Render up to first 10 pages at 130 DPI (crisp Chinese exam text while staying fast on VPS)
+    await execFileAsync('pdftoppm', ['-png', '-r', '130', '-f', '1', '-l', '10', pdfPath, join(workDir, 'page')], {
       timeout: 30_000,
     });
     const pngs = (await readdir(workDir))
@@ -88,6 +88,7 @@ async function ocrScannedPdf(buffer: Buffer): Promise<{ pages: string[]; fullTex
 
     const results: string[] = new Array(pngs.length).fill('');
     let idx = 0;
+    const ocrEnv = { ...process.env, OMP_THREAD_LIMIT: '1' };
     const ocrWorker = async () => {
       while (idx < pngs.length) {
         const i = idx++;
@@ -95,7 +96,7 @@ async function ocrScannedPdf(buffer: Buffer): Promise<{ pages: string[]; fullTex
           const { stdout } = await execFileAsync(
             'tesseract',
             [join(workDir, pngs[i]), 'stdout', '-l', 'chi_sim+eng', '--psm', '6'],
-            { timeout: 25_000, maxBuffer: 8 * 1024 * 1024 },
+            { timeout: 25_000, maxBuffer: 8 * 1024 * 1024, env: ocrEnv },
           );
           // Tesseract inserts spaces between adjacent Chinese characters — collapse them so regexes match cleanly
           results[i] = stdout
