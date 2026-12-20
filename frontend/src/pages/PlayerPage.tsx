@@ -464,13 +464,19 @@ export const PlayerPage: React.FC = () => {
   const wantPlayRef = useRef(false);
   const [effectiveVideoSrc, setEffectiveVideoSrc] = useState<string>('');
   const [isBuffering, setIsBuffering] = useState(false);
+  const [nativeResLabel, setNativeResLabel] = useState<string | null>(null);
+  const hdMp4RetryRef = useRef(0);
   const trackedPlayEpRef = useRef<string | null>(null);
 
   useEffect(() => {
     setEffectiveVideoSrc(streamInfo?.streamUrl || '');
+    setNativeResLabel(null);
+    hdMp4RetryRef.current = 0;
   }, [streamInfo?.streamUrl]);
 
   const activeQuality: ConcreteQuality = qualityMode === 'auto' ? autoQuality : qualityMode;
+  const qualityModeRef = useRef<QualityMode>(qualityMode);
+  qualityModeRef.current = qualityMode;
   // 夸克网盘 M3U8 仅提供 480×270 低码率流，而原生 MP4 提供 720P/1080P 高清原画（清晰板书）
   const useQuarkHdMp4 = Boolean(
     streamInfo?.provider === 'quark' &&
@@ -569,6 +575,8 @@ export const PlayerPage: React.FC = () => {
     };
 
     const tryAutoDowngrade = (reason: string): boolean => {
+      // 仅在“自动画质”模式下执行弱网自动降画质，绝不覆盖用户手动选定的 720P/1080P
+      if (qualityModeRef.current !== 'auto') return false;
       if (streamInfo.provider !== 'baidu' && streamInfo.provider !== 'quark') return false;
       const now = Date.now();
       if (now - lastDowngradeAtRef.current < 15_000) return false;
@@ -766,55 +774,29 @@ export const PlayerPage: React.FC = () => {
     }
   }, [activeHlsPlayback, streamInfo?.provider, streamInfo?.streamUrl, streamInfo?.fallbackProxyStreamUrl, activeQuality, showToast]);
 
-  // 夸克高清 720P/1080P 原画 MP4 模式：在 hls.destroy() 之后挂载原生 MP4 流，并监控弱网自动降级回流畅 480P M3U8
+  // 夸克高清 720P/1080P 原画 MP4 模式：在 hls.destroy() 之后挂载原生 MP4 流（严格尊重用户手动清晰度选择，绝不因首次加载索引头而误降画质）
   useEffect(() => {
     const video = videoRef.current;
-    if (!useQuarkHdMp4 || !streamInfo?.hdMp4StreamUrl || !video) return;
+    if (!useQuarkHdMp4 || !streamInfo?.hdMp4StreamUrl || !video) {
+      setNativeResLabel(null);
+      return;
+    }
     const targetSrc = streamInfo.hdMp4StreamUrl;
+    hdMp4RetryRef.current = 0;
     setStreamError(null);
     setIsBuffering(true);
     if (video.getAttribute('src') !== targetSrc) {
       video.src = targetSrc;
       video.load();
     }
-
-    let waitingTimer: number | null = null;
-    let stallTimes: number[] = [];
-    const onWaiting = () => {
-      setIsBuffering(true);
-      if (waitingTimer !== null) window.clearTimeout(waitingTimer);
-      waitingTimer = window.setTimeout(() => {
-        if (!video || video.paused || video.ended || video.readyState >= 3) return;
-        const now = Date.now();
-        stallTimes = [...stallTimes.filter((t) => now - t < 25_000), now];
-        if (stallTimes.length >= 2 && now - lastDowngradeAtRef.current >= 15_000) {
-          lastDowngradeAtRef.current = now;
-          if (video.currentTime > 0.5) qualitySwitchTimeRef.current = video.currentTime;
-          if (!video.paused) wantPlayRef.current = true;
-          setQualityMode('auto');
-          setAutoQuality('M3U8_AUTO_480');
-          setAutoDowngraded(true);
-          showToast('检测到高清原画缓冲偏慢，已自动降画质至 流畅 480P (M3U8) 保障流畅播放');
-        }
-      }, 4500);
-    };
-    const onReady = () => {
-      if (waitingTimer !== null) {
-        window.clearTimeout(waitingTimer);
-        waitingTimer = null;
-      }
-      setIsBuffering(false);
-    };
-    video.addEventListener('waiting', onWaiting);
+    const onReady = () => setIsBuffering(false);
     video.addEventListener('playing', onReady);
     video.addEventListener('canplay', onReady);
     return () => {
-      if (waitingTimer !== null) window.clearTimeout(waitingTimer);
-      video.removeEventListener('waiting', onWaiting);
       video.removeEventListener('playing', onReady);
       video.removeEventListener('canplay', onReady);
     };
-  }, [useQuarkHdMp4, streamInfo?.hdMp4StreamUrl, showToast]);
+  }, [useQuarkHdMp4, streamInfo?.hdMp4StreamUrl]);
 
   const trackVideoPlayOnce = useCallback(
     (type: 'video_play' | 'share_open' = 'video_play') => {
@@ -1039,6 +1021,10 @@ export const PlayerPage: React.FC = () => {
     if (Number.isFinite(v.duration) && v.duration > 0) {
       setMediaDuration(Math.floor(v.duration));
     }
+    if (v.videoHeight > 0) {
+      const h = v.videoHeight;
+      setNativeResLabel(h >= 1000 ? '1080P' : h >= 700 ? '720P' : h >= 460 ? '480P' : `${h}P`);
+    }
     v.playbackRate = speed;
     if (qualitySwitchTimeRef.current !== null) {
       const targetSec = qualitySwitchTimeRef.current;
@@ -1069,9 +1055,21 @@ export const PlayerPage: React.FC = () => {
 
   const handleVideoError = () => {
     if (!course || !activeEpisode) return;
-    // 夸克高清原画 MP4 加载失败时，自动无缝回退至流畅 480P M3U8 续播
+    const v = videoRef.current;
+    // 忽略 hls.destroy() 清空 src 或切换清晰度时的 MEDIA_ERR_ABORTED (code=1)，避免误触发降画质
+    if (!v || !v.getAttribute('src') || v.error?.code === 1) return;
+    // 夸克高清原画 MP4 加载失败时，先原地重试一次，仍失败再回退至流畅 480P M3U8
     if (useQuarkHdMp4) {
-      const resumeAt = videoRef.current?.currentTime || latestTimeRef.current;
+      if (hdMp4RetryRef.current < 1 && streamInfo?.hdMp4StreamUrl) {
+        hdMp4RetryRef.current += 1;
+        const resumeAt = v.currentTime > 0.5 ? v.currentTime : latestTimeRef.current;
+        if (resumeAt > 0.5) qualitySwitchTimeRef.current = resumeAt;
+        if (isPlaying || wantPlayRef.current) wantPlayRef.current = true;
+        v.src = streamInfo.hdMp4StreamUrl;
+        v.load();
+        return;
+      }
+      const resumeAt = v.currentTime || latestTimeRef.current;
       if (resumeAt > 0.5) qualitySwitchTimeRef.current = resumeAt;
       if (isPlaying || wantPlayRef.current) wantPlayRef.current = true;
       setQualityMode('auto');
@@ -1436,7 +1434,10 @@ export const PlayerPage: React.FC = () => {
                     setIsBuffering(false);
                   }}
                   onError={handleVideoError}
-                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
+                  onTimeUpdate={(e) => {
+                    if (qualitySwitchTimeRef.current !== null && e.currentTarget.currentTime < 0.5) return;
+                    setCurrentTime(e.currentTarget.currentTime);
+                  }}
                   onPlay={() => {
                     setIsPlaying(true);
                     trackVideoPlayOnce('video_play');
@@ -1569,7 +1570,7 @@ export const PlayerPage: React.FC = () => {
                 <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
                   <div className="px-3.5 py-2 rounded-full bg-black/70 text-white text-xs font-medium flex items-center gap-2 backdrop-blur-xs">
                     <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#00AEEC]" />
-                    <span>正在加载网盘视频分片...</span>
+                    <span>{useQuarkHdMp4 ? '正在加载夸克高清原画视频...' : '正在加载网盘视频分片...'}</span>
                   </div>
                 </div>
               )}
@@ -1761,7 +1762,7 @@ export const PlayerPage: React.FC = () => {
                             {qualityMode === 'auto'
                               ? `自动·${QUALITY_META[activeQuality].short}`
                               : useQuarkHdMp4
-                                ? `${QUALITY_META[activeQuality].short}·原画`
+                                ? `原画·${nativeResLabel || QUALITY_META[activeQuality].short}`
                                 : QUALITY_META[activeQuality].short}
                           </span>
                         </button>
