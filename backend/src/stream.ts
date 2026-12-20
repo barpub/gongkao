@@ -37,10 +37,10 @@ function parseRequestedQuality(raw: unknown): BaiduM3u8Quality | undefined {
 const maxRedirects = 4;
 const linkLifetime = 60;
 const m3u8Lifetime = 300;
-const segTokenTtlMs = 15 * 60_000;
+const segTokenTtlMs = 6 * 3600_000; // 6 hours so 3h+ lectures never expire mid-watch
 const maxConcurrentStreamsPerIp = 6;
 const streamRateWindowMs = 60_000;
-const maxStreamRequestsPerMin = 600;
+const maxStreamRequestsPerMin = 1800;
 const segCacheMaxBytes = 24 * 1024 * 1024; // 24 MB RAM LRU across active HLS streams (zero disk)
 const segCacheTtlMs = 120_000;
 const segPrefetchAhead = 8;
@@ -407,14 +407,21 @@ export class StreamProxy {
     }
   }
 
-  private async fetchM3u8(entry: CatalogEntry, file: RemoteFile, quality?: BaiduM3u8Quality): Promise<M3u8Playlist> {
+  private async fetchM3u8(
+    entry: CatalogEntry,
+    file: RemoteFile,
+    quality?: BaiduM3u8Quality,
+    forceRefresh = false,
+  ): Promise<M3u8Playlist> {
     const { source } = entry;
     const version = fileVersion(entry, file);
     const effectiveQuality = quality ?? this.cloudConfig?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
     const key = `m3u8/${source.id}/${version}/${file.id}/${effectiveQuality}`;
-    const saved = this.m3u8Cache.get(key);
-    if (saved && saved.expires > Date.now()) {
-      return saved.playlist;
+    if (!forceRefresh) {
+      const saved = this.m3u8Cache.get(key);
+      if (saved && saved.expires > Date.now()) {
+        return saved.playlist;
+      }
     }
     if (this.m3u8Cache.size >= 128) this.m3u8Cache.delete(this.m3u8Cache.keys().next().value!);
 
@@ -803,7 +810,8 @@ export class StreamProxy {
     }
     const requestedQuality = parseRequestedQuality(req.query.quality);
     const effectiveQuality = requestedQuality ?? this.cloudConfig?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
-    const playlist = await this.fetchM3u8(entry, file, requestedQuality);
+    const forceRefresh = req.query.refresh === '1';
+    const playlist = await this.fetchM3u8(entry, file, requestedQuality, forceRefresh);
     const proxySegments = req.query.proxySegments === '1';
     const playlistKey = `${entry.source.id}/${expectedV}/${file.id}/${effectiveQuality}`;
     const body = this.rewriteM3u8(playlist, proxySegments, playlistKey, entry.source.provider);

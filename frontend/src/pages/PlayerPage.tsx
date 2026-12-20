@@ -576,8 +576,13 @@ export const PlayerPage: React.FC = () => {
 
     if (Hls.isSupported()) {
       let networkRetryCount = 0;
+      let manifestRefreshCount = 0;
       let slowFragCount = 0;
       let stallTimes: number[] = [];
+      let lastWatchdogTime = -1;
+      let stalledTicks = 0;
+      let currentSourceUrl = initialSrc;
+
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
@@ -592,11 +597,30 @@ export const PlayerPage: React.FC = () => {
         fragLoadingTimeOut: 30000,
         fragLoadingMaxRetry: 4,
       });
+
+      const refreshManifestAtCurrentPos = (reason: string): boolean => {
+        if (manifestRefreshCount >= 3) return false;
+        manifestRefreshCount += 1;
+        const resumeAt = video.currentTime > 0.5 ? video.currentTime : latestTimeRef.current;
+        if (resumeAt > 0.5) {
+          qualitySwitchTimeRef.current = resumeAt;
+        }
+        if (!video.paused) wantPlayRef.current = true;
+        setIsBuffering(true);
+        const sep = currentSourceUrl.includes('?') ? '&' : '?';
+        const refreshedUrl = `${currentSourceUrl.replace(/([?&])(refresh|ts)=[^&]*/g, '').replace(/[?&]+$/, '')}${sep}refresh=1&ts=${Date.now()}`;
+        hls.loadSource(refreshedUrl);
+        hls.startLoad(resumeAt > 0.5 ? resumeAt : -1);
+        showToast(`${reason}，已自动刷新视频流并从 ${formatTime(resumeAt)} 无缝续播`);
+        return true;
+      };
+
       hlsRef.current = hls;
       hls.loadSource(initialSrc);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         networkRetryCount = 0;
+        stalledTicks = 0;
         setStreamError(null);
         if (qualitySwitchTimeRef.current !== null) {
           const targetSec = qualitySwitchTimeRef.current;
@@ -610,6 +634,8 @@ export const PlayerPage: React.FC = () => {
         resumeIfWanted();
       });
       hls.on(Hls.Events.FRAG_LOADED, (_event, data) => {
+        manifestRefreshCount = 0;
+        stalledTicks = 0;
         const stats = data.frag?.stats?.loading;
         if (!stats || !stats.end || !stats.start) return;
         const loadMs = stats.end - stats.start;
@@ -624,10 +650,11 @@ export const PlayerPage: React.FC = () => {
         }
       });
       hls.on(Hls.Events.ERROR, (_event, data) => {
+        const respCode = data.response?.code ?? 0;
         const isCorsFragError =
           data.type === Hls.ErrorTypes.NETWORK_ERROR &&
           (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR || data.details === Hls.ErrorDetails.KEY_LOAD_ERROR) &&
-          (!data.response || data.response.code === 0);
+          (!data.response || respCode === 0);
         if (
           (data.fatal || isCorsFragError) &&
           data.type === Hls.ErrorTypes.NETWORK_ERROR &&
@@ -635,9 +662,18 @@ export const PlayerPage: React.FC = () => {
           fallbackSrc
         ) {
           usedFallback = true;
+          currentSourceUrl = fallbackSrc;
           hls.loadSource(fallbackSrc);
           hls.startLoad();
           return;
+        }
+        // If an upstream cloud segment URL expired (403/410/502), silently refresh the M3U8 manifest and resume at the exact second!
+        if (
+          data.type === Hls.ErrorTypes.NETWORK_ERROR &&
+          (data.details === Hls.ErrorDetails.FRAG_LOAD_ERROR || data.details === Hls.ErrorDetails.KEY_LOAD_ERROR) &&
+          (respCode === 403 || respCode === 410 || respCode === 502)
+        ) {
+          if (refreshManifestAtCurrentPos('视频分片链接已到期')) return;
         }
         if (
           data.details === Hls.ErrorDetails.BUFFER_STALLED_ERROR ||
@@ -652,6 +688,7 @@ export const PlayerPage: React.FC = () => {
         if (!data.fatal) return;
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR) {
           if (tryAutoDowngrade('视频流加载缓慢')) return;
+          if (refreshManifestAtCurrentPos('检测到分片中断')) return;
           if (networkRetryCount < 2) {
             networkRetryCount += 1;
             setIsBuffering(true);
@@ -673,7 +710,33 @@ export const PlayerPage: React.FC = () => {
         setIsBuffering(false);
         setStreamError('M3U8 视频流加载失败，可能因网盘凭证过期或风控，可点击重试或跳转原网盘播放。');
       });
+
+      // 8 秒卡死自愈看门狗：正在播放但进度停滞时，自动恢复拉流或静默续签 M3U8
+      const watchdog = window.setInterval(() => {
+        if (hlsRef.current !== hls) return;
+        if (video.paused || video.ended) {
+          stalledTicks = 0;
+          lastWatchdogTime = video.currentTime;
+          return;
+        }
+        if (Math.abs(video.currentTime - lastWatchdogTime) < 0.05) {
+          stalledTicks += 1;
+          if (stalledTicks === 4) {
+            setIsBuffering(true);
+            hls.startLoad(video.currentTime > 0.5 ? video.currentTime : -1);
+          } else if (stalledTicks === 7) {
+            if (!refreshManifestAtCurrentPos('检测到画面长时间卡顿')) {
+              hls.recoverMediaError();
+            }
+          }
+        } else {
+          stalledTicks = 0;
+          lastWatchdogTime = video.currentTime;
+        }
+      }, 2000);
+
       return () => {
+        window.clearInterval(watchdog);
         hls.destroy();
         if (hlsRef.current === hls) hlsRef.current = null;
       };
