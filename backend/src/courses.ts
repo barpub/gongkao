@@ -8,6 +8,7 @@ import { pollQuarkQrLogin, startQuarkQrLogin } from './quark-qr.js';
 import { handoutMeta } from './catalog.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
 import { serveCourseCover, serveEpisodeCover } from './cover.js';
+import { type DeepLinkResolver, folderOfFilePath } from './deep-link.js';
 import type { EmbeddedOpenlist } from './embedded-openlist.js';
 import { autoCalibrateEpisodeFromHandout, WholeSiteCalibrator, type AutoCalibrateResult } from './handout-calibrator.js';
 import { locateNearbyHandouts, queryHandoutLibrary, queryPaperFiles } from './library.js';
@@ -120,6 +121,7 @@ export function courseRoutes(
   stream?: StreamProxy,
   embeddedOpenlist?: EmbeddedOpenlist,
   providedSmartImporter?: SmartShareImporter,
+  deepLinks?: DeepLinkResolver,
 ) {
   const router = Router();
   router.get('/courses', (req, res) => {
@@ -196,7 +198,20 @@ export function courseRoutes(
     if (entry.course.published === false) {
       throw new ApiError(404, entry.source.errorMessage || '课程暂未上架或已隐藏');
     }
-    res.json({ course: publicCourse(entry) });
+    const course = publicCourse(entry);
+    if (entry.source.liveMode === 'live_share' && (entry.source.provider === 'baidu' || entry.source.provider === 'quark')) {
+      const srcId = encodeURIComponent(entry.source.id);
+      for (const ep of course.episodes) {
+        if (ep.handoutFiles?.length) {
+          ep.handoutFiles = ep.handoutFiles.map(hf =>
+            hf.folderPath
+              ? { ...hf, transferUrl: `/api/transfers/open-folder?sourceId=${srcId}&dir=${encodeURIComponent(hf.folderPath)}` }
+              : hf,
+          );
+        }
+      }
+    }
+    res.json({ course });
   });
 
   // 公开真题资料区接口（免登录可浏览、检索与直跳转存）
@@ -238,7 +253,16 @@ export function courseRoutes(
     const q = queryText(req.query.q);
     const page = Number(req.query.page) || 1;
     const pageSize = Number(req.query.pageSize) || 40;
-    res.json(queryPaperFiles(store.data, { examType, region, year, q, page, pageSize }));
+    const result = queryPaperFiles(store.data, { examType, region, year, q, page, pageSize });
+    result.items = result.items.map(item =>
+      (item.provider === 'baidu' || item.provider === 'quark') && item.folderPath
+        ? {
+            ...item,
+            transferUrl: `/api/transfers/open-folder?paperId=${encodeURIComponent(item.collectionId)}&dir=${encodeURIComponent(item.folderPath)}`,
+          }
+        : item,
+    );
+    res.json(result);
   });
 
   // 公开讲义区：按机构/名师 × 视频分类 × 所属课程汇总全部讲义（防止找不到视频的讲义）
@@ -250,7 +274,28 @@ export function courseRoutes(
     const q = queryText(req.query.q);
     const page = Number(req.query.page) || 1;
     const pageSize = Number(req.query.pageSize) || 40;
-    res.json(queryHandoutLibrary(store.data, { institution, examCategory, subject, courseId, q, page, pageSize }));
+    const result = queryHandoutLibrary(store.data, { institution, examCategory, subject, courseId, q, page, pageSize });
+    const sourceByCourse = new Map(store.data.catalog.map(c => [c.course.id, c.source.id]));
+    const paperIds = new Set((store.data.papers ?? []).map(p => p.id));
+    result.items = result.items.map(item => {
+      const dir = folderOfFilePath(item.fullPath);
+      if ((item.provider !== 'baidu' && item.provider !== 'quark') || !dir || !item.courseId) return item;
+      const srcId = sourceByCourse.get(item.courseId);
+      if (srcId) {
+        return {
+          ...item,
+          transferUrl: `/api/transfers/open-folder?sourceId=${encodeURIComponent(srcId)}&dir=${encodeURIComponent(dir)}`,
+        };
+      }
+      if (paperIds.has(item.courseId)) {
+        return {
+          ...item,
+          transferUrl: `/api/transfers/open-folder?paperId=${encodeURIComponent(item.courseId)}&dir=${encodeURIComponent(dir)}`,
+        };
+      }
+      return item;
+    });
+    res.json(result);
   });
 
   router.get('/courses/:courseId/cover', async (req, res) => {
@@ -261,9 +306,42 @@ export function courseRoutes(
   });
 
   // 按视频位置寻找讲义 + 视频所在目录转存直链
-  router.get('/courses/:courseId/episodes/:episodeId/nearby-handouts', (req, res) => {
+  router.get('/courses/:courseId/episodes/:episodeId/nearby-handouts', async (req, res) => {
     const q = queryText(req.query.q);
-    res.json(locateNearbyHandouts(store.data, req.params.courseId, req.params.episodeId, q));
+    const result = locateNearbyHandouts(store.data, req.params.courseId, req.params.episodeId, q);
+    if (deepLinks) {
+      const entry = findEpisode(store.data, req.params.courseId, req.params.episodeId);
+      if (entry.source.liveMode === 'live_share' && (entry.source.provider === 'baidu' || entry.source.provider === 'quark')) {
+        const dirs = new Set<string>();
+        if (result.videoDir) dirs.add(result.videoDir);
+        if (entry.source.folderPath) dirs.add(entry.source.folderPath);
+        for (const g of result.groups) {
+          for (const item of g.items) {
+            const d = folderOfFilePath(item.fullPath);
+            if (d) dirs.add(d);
+          }
+        }
+        const resolvedMap = new Map<string, string>();
+        await Promise.all(
+          [...dirs].map(async dir => {
+            resolvedMap.set(dir, await deepLinks.resolve(entry.source, dir));
+          }),
+        );
+        if (result.videoDir && resolvedMap.has(result.videoDir)) {
+          result.videoTransferUrl = resolvedMap.get(result.videoDir)!;
+        }
+        if (entry.source.folderPath && resolvedMap.has(entry.source.folderPath)) {
+          result.courseTransferUrl = resolvedMap.get(entry.source.folderPath)!;
+        }
+        for (const g of result.groups) {
+          for (const item of g.items) {
+            const d = folderOfFilePath(item.fullPath);
+            if (d && resolvedMap.has(d)) item.transferUrl = resolvedMap.get(d)!;
+          }
+        }
+      }
+    }
+    res.json(result);
   });
 
   // 按需从 OpenList / 网盘云端读取已自动绑定的 .kgq.json 题库（零本地存储）

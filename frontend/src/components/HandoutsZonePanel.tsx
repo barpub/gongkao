@@ -98,7 +98,7 @@ export const HandoutsZonePanel: React.FC<Props> = ({ initialKeyword = '', initia
       provider: item.provider,
     });
     const url = item.transferUrl || item.shareUrl;
-    if (url && url.startsWith('http')) {
+    if (url && (url.startsWith('http') || url.startsWith('/'))) {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
     const meta = CLOUD_PROVIDER_META[item.provider];

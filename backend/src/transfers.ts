@@ -4,6 +4,7 @@ import { z } from 'zod';
 import type { Adapters } from './adapters/index.js';
 import { bearer, readJson } from './adapters/metadata.js';
 import { applyAnalyticsEvent } from './analytics.js';
+import { type DeepLinkResolver, folderOfFilePath, shortFolderLabel } from './deep-link.js';
 import { ApiError, findEpisode } from './model.js';
 import type { JsonStore } from './store.js';
 import type { CloudProvider, HandoutLink } from './types.js';
@@ -55,7 +56,11 @@ export class Transfers {
   private readonly tickets = new Map<string, Ticket>();
   private readonly cleanup = setInterval(() => this.expire(), 60_000).unref();
 
-  constructor(private readonly adapters: Adapters, private readonly env: NodeJS.ProcessEnv) {}
+  constructor(
+    private readonly adapters: Adapters,
+    private readonly env: NodeJS.ProcessEnv,
+    private readonly deepLinks?: DeepLinkResolver,
+  ) {}
 
   private expire() {
     for (const [id, ticket] of this.tickets) if (ticket.expires <= Date.now()) this.tickets.delete(id);
@@ -92,6 +97,37 @@ export class Transfers {
 
   routes(store: JsonStore) {
     const router = Router();
+    // 精准目录直达 302 跳转（仅允许本站已登记的分享源/真题集合，杜绝开放重定向）
+    router.get('/transfers/open-folder', async (req, res) => {
+      const sourceId = queryText(req.query.sourceId);
+      const paperId = queryText(req.query.paperId);
+      const dir = queryText(req.query.dir);
+      if (sourceId) {
+        const entry = store.data.catalog.find(c => c.source.id === sourceId);
+        if (!entry) throw new ApiError(404, '找不到该分享源');
+        const target = this.deepLinks
+          ? await this.deepLinks.resolve(entry.source, dir || entry.source.folderPath)
+          : entry.source.shareUrl;
+        res.redirect(302, target);
+        return;
+      }
+      if (paperId) {
+        const paper = (store.data.papers ?? []).find(p => p.id === paperId);
+        if (!paper) throw new ApiError(404, '找不到该真题资料');
+        const sourceCfg = {
+          provider: paper.provider,
+          shareUrl: paper.shareUrl,
+          extractCode: paper.extractCode,
+          folderPath: paper.folderPath,
+        };
+        const target = this.deepLinks
+          ? await this.deepLinks.resolve(sourceCfg, dir || paper.folderPath)
+          : paper.shareUrl;
+        res.redirect(302, target);
+        return;
+      }
+      throw new ApiError(400, '缺少分享源标识');
+    });
     router.get('/transfers/:provider/:id', (req, res) => {
       const ticket = this.tickets.get(req.params.id);
       if (!ticket || ticket.provider !== req.params.provider || ticket.expires <= Date.now()) throw new ApiError(404, '转存链接已失效');
@@ -116,7 +152,8 @@ export class Transfers {
       if (destination === 'local') {
         throw new ApiError(403, '本平台讲义仅支持网盘一键转存，不提供本地 PDF 直接下载');
       }
-      const { course, episode } = findEpisode(store.data, req.params.courseId, req.params.episodeId);
+      const entry = findEpisode(store.data, req.params.courseId, req.params.episodeId);
+      const { course, episode, source } = entry;
       const link = episode.handoutLinks.find(item => item.provider === destination);
       if (!link) throw new ApiError(404, '尚未配置此讲义');
       await store.update(db => {
@@ -128,8 +165,20 @@ export class Transfers {
         });
       });
       const local = link.url.startsWith('/');
-      const transferUrl = local ? absolute(req, this.env, link.url) : link.url;
-      let message = `已打开${link.label}分享，请在网盘中确认转存`;
+      let transferUrl = local ? absolute(req, this.env, link.url) : link.url;
+      let folderHint: string | undefined;
+      if (!local && source.liveMode === 'live_share' && destination === source.provider && this.deepLinks) {
+        const videoFile = entry.files.find(f => f.id === episode.remoteFileId);
+        const targetDir =
+          episode.handoutFiles?.[0]?.folderPath ||
+          folderOfFilePath(videoFile?.fullPath) ||
+          source.folderPath;
+        transferUrl = await this.deepLinks.resolve(source, targetDir, videoFile);
+        folderHint = shortFolderLabel(targetDir);
+      }
+      let message = folderHint
+        ? `已直达目录「${folderHint}」，请在${link.label}中确认转存`
+        : `已打开${link.label}分享，请在网盘中确认转存`;
       if (link.extractCode) message += `（提取码 ${link.extractCode}）`;
       if (local) message = `请打开${link.label}完成讲义转存`;
       res.json({ ok: true, provider: destination, transferUrl, extractCode: link.extractCode, fileName: episode.handoutFileName, message });

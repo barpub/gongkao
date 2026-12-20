@@ -10,6 +10,7 @@ import { authRoutes } from './auth.js';
 import { RuntimeCloudConfig } from './cloud-config.js';
 import { initialDatabase } from './content/seed.js';
 import { courseRoutes } from './courses.js';
+import { DeepLinkResolver } from './deep-link.js';
 import { EmbeddedOpenlist } from './embedded-openlist.js';
 import { ApiError } from './model.js';
 import { noteRoutes } from './notes.js';
@@ -56,8 +57,9 @@ export async function createApp(options: Options = {}) {
   const hub = new SseHub(options.heartbeatMs);
   const smartImporter = new SmartShareImporter(store, adapters, hub, cloudConfig);
   const watcher = new ShareLinkWatcher(store, adapters, hub, smartImporter, env);
-  const transfers = new Transfers(adapters, env);
-  const stream = new StreamProxy(store, adapters, env, cloudConfig);
+  const deepLinks = new DeepLinkResolver(cloudConfig);
+  const transfers = new Transfers(adapters, env, deepLinks);
+  const stream = new StreamProxy(store, adapters, env, cloudConfig, deepLinks);
   const app = express();
   if (env.TRUST_PROXY === 'true' || env.TRUST_PROXY === '1') {
     app.set('trust proxy', 1);
@@ -127,7 +129,7 @@ export async function createApp(options: Options = {}) {
   app.use('/api',
     authRoutes(store, env),
     analyticsRoutes(store),
-    courseRoutes(store, watcher, hub, env, cloudConfig, adapters, stream, embeddedOpenlist, smartImporter),
+    courseRoutes(store, watcher, hub, env, cloudConfig, adapters, stream, embeddedOpenlist, smartImporter, deepLinks),
     studyRoutes(store),
     noteRoutes(store, transfers),
     transfers.routes(store),

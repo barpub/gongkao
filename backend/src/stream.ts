@@ -11,6 +11,7 @@ import type { Adapters } from './adapters/index.js';
 import { browserAgent } from './adapters/metadata.js';
 import { providerHost, providers, type M3u8Playlist, type StreamTarget } from './adapters/share.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
+import { type DeepLinkResolver, folderOfFilePath } from './deep-link.js';
 import { buildProviderDeepLink } from './handout-matcher.js';
 import { ApiError, byId, bySource, findEpisode, sha256, type CatalogEntry, type RemoteFile } from './model.js';
 import type { JsonStore } from './store.js';
@@ -327,6 +328,7 @@ export class StreamProxy {
     private readonly adapters: Adapters,
     env: NodeJS.ProcessEnv,
     private readonly cloudConfig?: RuntimeCloudConfig,
+    private readonly deepLinks?: DeepLinkResolver,
   ) {
     this.allow = new Set((env.STREAM_ALLOWED_HOSTS || '').split(',').map(host => host.trim().toLowerCase()).filter(Boolean));
     this.rateLimitDisabled = env.STREAM_DISABLE_RATE_LIMIT === 'true';
@@ -612,7 +614,14 @@ export class StreamProxy {
     const canStream = !demo && (adapter.canStream ? adapter.canStream(source) : true);
     const canM3u8 = !demo && Boolean(adapter.canM3u8?.(source));
     const openlistEnabled = Boolean(this.adapters.openlist?.enabled);
-    const shareDeepUrl = buildProviderDeepLink(source, file) || source.shareUrl;
+    const videoDir = folderOfFilePath(file.fullPath) || source.folderPath;
+    const shareDeepUrl = !demo && this.deepLinks
+      ? await this.deepLinks.resolve(source, videoDir, file, 2_500)
+      : buildProviderDeepLink(source, file) || source.shareUrl;
+    const handoutDir = episode.handoutFiles?.[0]?.folderPath;
+    if (!demo && this.deepLinks && handoutDir && handoutDir !== videoDir) {
+      void this.deepLinks.resolve(source, handoutDir);
+    }
     const preferredMode = course.playbackMode ?? this.cloudConfig?.defaultPlaybackMode;
     const v = fileVersion(entry, file);
     const streamOrigin = this.cloudConfig?.streamOrigin || '';
