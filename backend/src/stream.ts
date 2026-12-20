@@ -615,8 +615,9 @@ export class StreamProxy {
     const shareDeepUrl = buildProviderDeepLink(source, file) || source.shareUrl;
     const preferredMode = course.playbackMode ?? this.cloudConfig?.defaultPlaybackMode;
     const v = fileVersion(entry, file);
-    const proxyPath = `/api/stream/proxy/${encodeURIComponent(source.id)}/${encodeURIComponent(file.id)}?v=${v}`;
-    const hlsPath = `/api/stream/hls/${encodeURIComponent(source.id)}/${encodeURIComponent(file.id)}/index.m3u8?v=${v}`;
+    const streamOrigin = this.cloudConfig?.streamOrigin || '';
+    const proxyPath = `${streamOrigin}/api/stream/proxy/${encodeURIComponent(source.id)}/${encodeURIComponent(file.id)}?v=${v}`;
+    const hlsPath = `${streamOrigin}/api/stream/hls/${encodeURIComponent(source.id)}/${encodeURIComponent(file.id)}/index.m3u8?v=${v}`;
 
     // Zero-server-bandwidth mode 1: explicit share redirect or live share without any streaming credentials.
     if (!demo && (preferredMode === 'share_redirect' || (!preferredMode && !canStream && !canM3u8))) {
@@ -654,8 +655,10 @@ export class StreamProxy {
             remoteFileName: file.name,
             note:
               source.provider === 'quark'
-                ? '夸克 M3U8 低码率流畅播放（支持弱网自动降画质，不占用服务器本地硬盘）。'
-                : '百度 M3U8 流畅播放（HLS 站内无缝解码，不占用服务器本地硬盘）。',
+                ? streamOrigin
+                  ? '夸克视频已分流至独立直连域名（零主站加速流量，支持切换高清原画）。'
+                  : '夸克 M3U8 低码率流畅播放（支持切换原画高清，不占用服务器本地硬盘）。'
+                : '百度 M3U8 浏览器直连网盘 CDN（零加速流量与服务器视频带宽，异常自动兜底）。',
           };
         } catch (err) {
           console.warn(`[stream] ${source.provider} M3U8 fallback for ${source.id}/${file.id}:`, (err as Error)?.message || err);

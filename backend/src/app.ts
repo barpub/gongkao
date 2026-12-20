@@ -107,6 +107,20 @@ export async function createApp(options: Options = {}) {
   app.get('/api/courses/:courseId/episodes/:episodeId/stream-info', async (req, res) => {
     res.json(await stream.info(req.params.courseId, req.params.episodeId, req));
   });
+  app.use('/api/stream', (req, res, next) => {
+    res.set({
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, HEAD, OPTIONS',
+      'Access-Control-Allow-Headers': 'Range, If-Range',
+      'Access-Control-Expose-Headers': 'Content-Length, Content-Range, Accept-Ranges, Content-Type',
+      'Access-Control-Max-Age': '86400',
+    });
+    if (req.method === 'OPTIONS') {
+      res.status(204).end();
+      return;
+    }
+    next();
+  });
   app.get('/api/stream/proxy/:sourceId/:remoteFileId', async (req, res) => stream.pipe(req, res));
   app.get('/api/stream/hls/:sourceId/:remoteFileId/index.m3u8', async (req, res) => stream.serveM3u8(req, res));
   app.get('/api/stream/hls-seg', async (req, res) => stream.pipeHlsSegment(req, res));

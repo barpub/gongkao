@@ -500,6 +500,7 @@ export const api = {
     baiduM3u8Quality?: BaiduM3u8Quality;
     baiduPublicList?: boolean;
     defaultPlaybackMode?: PlaybackMode;
+    streamOrigin?: string;
     applyModeToAll?: boolean;
   }) {
     return request<{ ok: boolean; config: CloudConfigView; updatedCount: number }>('/api/admin/cloud-config', {

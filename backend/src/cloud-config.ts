@@ -143,6 +143,16 @@ export class RuntimeCloudConfig {
     return this.saved().defaultPlaybackMode;
   }
 
+  get streamOrigin(): string {
+    const raw = (this.saved().streamOrigin ?? (this.env.STREAM_ORIGIN || '')).trim();
+    if (!raw) return '';
+    const parsed = URL.parse(raw);
+    if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+      return '';
+    }
+    return parsed.origin;
+  }
+
   get lastAuthError(): string | undefined {
     return this.saved().lastAuthError;
   }
@@ -187,6 +197,7 @@ export class RuntimeCloudConfig {
       baiduM3u8Quality: this.baiduM3u8Quality,
       baiduPublicList: this.baiduPublicList,
       defaultPlaybackMode: this.defaultPlaybackMode ?? (this.baiduCookie || this.openlistBaseUrl ? 'baidu_m3u8' : 'share_redirect'),
+      ...(this.streamOrigin ? { streamOrigin: this.streamOrigin } : {}),
       activeProvider: this.activeProvider,
       enabledProviders: this.enabledProviders,
       providers,

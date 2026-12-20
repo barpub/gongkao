@@ -21,6 +21,7 @@ export interface CloudConfigRecord {
   baiduM3u8Quality?: BaiduM3u8Quality;
   baiduPublicList?: boolean;
   defaultPlaybackMode?: PlaybackMode;
+  streamOrigin?: string;
   lastAuthError?: string;
   updatedAt?: string;
 }

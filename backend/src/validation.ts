@@ -35,6 +35,7 @@ export const cloudConfigPatch = z.strictObject({
   baiduM3u8Quality: baiduM3u8Quality.optional(),
   baiduPublicList: z.boolean().optional(),
   defaultPlaybackMode: playbackMode.optional(),
+  streamOrigin: z.string().trim().max(256).optional(),
   applyModeToAll: z.boolean().optional(),
 });
 

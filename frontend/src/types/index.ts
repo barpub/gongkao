@@ -352,6 +352,7 @@ export interface CloudConfigView {
   baiduM3u8Quality: BaiduM3u8Quality;
   baiduPublicList: boolean;
   defaultPlaybackMode: PlaybackMode;
+  streamOrigin?: string;
   activeProvider: CloudProvider;
   enabledProviders: CloudProvider[];
   providers: ProviderConfigStatus[];

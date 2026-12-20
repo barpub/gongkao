@@ -549,7 +549,9 @@ export const PlayerPage: React.FC = () => {
     }
 
     const supportsAdaptiveHls = streamInfo.provider === 'baidu' || streamInfo.provider === 'quark';
-    const preferProxy = supportsAdaptiveHls && Boolean(streamInfo.fallbackProxyStreamUrl);
+    // 百度 M3U8 分片由浏览器直连百度 CDN（ACAO: *，零加速流量、零服务器带宽），仅跨域/网络失败时自动回退代理；
+    // 夸克 CDN 强校验网盘 Cookie，必须走站端代理（可配置独立直连视频域名 STREAM_ORIGIN 避开主站加速流量）
+    const preferProxy = streamInfo.provider === 'quark' && Boolean(streamInfo.fallbackProxyStreamUrl);
     const baseSrc = preferProxy ? streamInfo.fallbackProxyStreamUrl! : streamInfo.streamUrl;
     const initialSrc = supportsAdaptiveHls ? appendQualityParam(baseSrc, activeQuality) : baseSrc;
     const fallbackSrc = streamInfo.fallbackProxyStreamUrl

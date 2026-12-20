@@ -141,6 +141,7 @@ export const AdminPage: React.FC = () => {
   const [bdCookieInput, setBdCookieInput] = useState('');
   const [bdQuality, setBdQuality] = useState<BaiduM3u8Quality>('M3U8_AUTO_480');
   const [defaultMode, setDefaultMode] = useState<PlaybackMode>('baidu_m3u8');
+  const [streamOriginInput, setStreamOriginInput] = useState('');
   const [savingCloud, setSavingCloud] = useState(false);
   const [testingOl, setTestingOl] = useState(false);
   const [olTestMsg, setOlTestMsg] = useState<string | null>(null);
@@ -233,6 +234,7 @@ export const AdminPage: React.FC = () => {
       setOlUse302(cfgRes.config.openlistUse302);
       setBdQuality(cfgRes.config.baiduM3u8Quality);
       setDefaultMode(cfgRes.config.defaultPlaybackMode);
+      setStreamOriginInput(cfgRes.config.streamOrigin || '');
       setProvider(cfgRes.config.activeProvider || 'baidu');
 
       setEditUrls((prev) => {
@@ -425,6 +427,7 @@ export const AdminPage: React.FC = () => {
         openlistUse302: olUse302,
         baiduM3u8Quality: bdQuality,
         defaultPlaybackMode: defaultMode,
+        streamOrigin: streamOriginInput.trim(),
         applyModeToAll,
       };
       if (olToken.trim()) payload.openlistToken = olToken.trim();
@@ -2376,6 +2379,44 @@ export const AdminPage: React.FC = () => {
                   className="px-3 py-1.5 rounded-lg bg-[#FB7299] text-white font-semibold hover:opacity-90 disabled:opacity-50"
                 >
                   一键应用到全站课程
+                </button>
+              </div>
+            </div>
+
+            {/* 视频独立直连域名分流（避免视频流消耗主站 CDN / 加速流量） */}
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+              <div className="space-y-0.5 min-w-[240px] flex-1">
+                <div className="font-bold text-xs text-emerald-900 flex items-center gap-2">
+                  <span>视频独立直连域名分流（省主站加速流量）</span>
+                  {cloudCfg?.streamOrigin ? (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-semibold">
+                      已分流：{cloudCfg.streamOrigin}
+                    </span>
+                  ) : (
+                    <span className="px-2 py-0.5 rounded-full bg-white border border-emerald-300 text-emerald-700 text-[10px] font-semibold">
+                      百度已直连 CDN · 夸克预留分流
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-emerald-800/85 leading-relaxed">
+                  百度 M3U8 已默认由浏览器直连百度 CDN（0 加速流量、0 服务器带宽）。如需让夸克视频也完全不走主站加速流量，请填写一个<strong>不走加速/灰云直连源站</strong>的 HTTPS 子域名（如 <code className="font-mono">https://stream.tangarcin.com</code>），留空则走主站域名。
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+                <input
+                  type="url"
+                  value={streamOriginInput}
+                  onChange={(e) => setStreamOriginInput(e.target.value)}
+                  placeholder="https://stream.tangarcin.com（留空不启用）"
+                  className="w-full sm:w-72 rounded-lg bg-white border border-emerald-300 focus:border-emerald-500 px-3 py-1.5 font-mono text-xs outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={savingCloud}
+                  onClick={() => void handleSaveCloudConfig(false)}
+                  className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold shrink-0"
+                >
+                  保存分流域名
                 </button>
               </div>
             </div>

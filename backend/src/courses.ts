@@ -595,6 +595,19 @@ export function courseRoutes(
       if (fields.baiduM3u8Quality !== undefined) next.baiduM3u8Quality = fields.baiduM3u8Quality;
       if (fields.baiduPublicList !== undefined) next.baiduPublicList = fields.baiduPublicList;
       if (fields.defaultPlaybackMode !== undefined) next.defaultPlaybackMode = fields.defaultPlaybackMode;
+      if (fields.streamOrigin !== undefined) {
+        const trimmed = fields.streamOrigin.trim();
+        if (!trimmed) {
+          next.streamOrigin = '';
+        } else {
+          const withScheme = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+          const parsed = URL.parse(withScheme);
+          if (!parsed || (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') || parsed.username || parsed.password) {
+            throw new ApiError(400, '视频独立直连域名格式无效，请填写如 https://stream.tangarcin.com');
+          }
+          next.streamOrigin = parsed.origin;
+        }
+      }
       delete next.lastAuthError;
       db.cloudConfig = next;
       if (applyModeToAll && fields.defaultPlaybackMode) {
