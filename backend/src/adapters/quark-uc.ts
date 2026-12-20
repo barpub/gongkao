@@ -377,7 +377,7 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
     if (code !== 0) return null;
     const mp4Items = list.filter(v => v.video_info?.format !== 'm3u8');
     if (!mp4Items.length) return null;
-    const prefOrder = ['normal', 'low', 'high', 'super'];
+    const prefOrder = ['super', 'high', 'normal', 'low'];
     let picked = mp4Items[0];
     for (const r of prefOrder) {
       const hit = mp4Items.find(v => v.resolution === r);

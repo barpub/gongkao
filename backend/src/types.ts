@@ -133,6 +133,7 @@ export interface StreamInfo {
   mode: 'hls_m3u8' | 'proxy_stream' | 'direct_url' | 'share_redirect' | 'demo_canvas';
   streamUrl: string;
   fallbackProxyStreamUrl?: string;
+  hdMp4StreamUrl?: string;
   shareDeepUrl?: string;
   extractCode?: string;
   provider: CloudProvider;

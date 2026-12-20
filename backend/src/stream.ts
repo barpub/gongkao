@@ -582,6 +582,7 @@ export class StreamProxy {
             mode: 'hls_m3u8',
             streamUrl: hlsPath,
             fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
+            ...(source.provider === 'quark' ? { hdMp4StreamUrl: proxyPath } : {}),
             shareDeepUrl,
             extractCode: source.extractCode,
             provider: source.provider,
@@ -933,7 +934,7 @@ export class StreamProxy {
     try {
       const target = await this.link(entry, file);
       upstream = await openStream(target, req, controller.signal, this.allow);
-      if ([401, 403, 410].includes(upstream.statusCode ?? 0)) {
+      if ([401, 403, 410, 412].includes(upstream.statusCode ?? 0)) {
         upstream.destroy();
         const fresh = await this.link(entry, file, target);
         upstream = await openStream(fresh, req, controller.signal, this.allow);
