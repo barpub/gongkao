@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import type { Adapters } from './adapters/index.js';
 import { parseShareUrl } from './adapters/share.js';
-import { buildAnalyticsSummary } from './analytics.js';
+import { buildAnalyticsSummary, getSiteAnnouncement, type TrafficTracker } from './analytics.js';
 import { account } from './auth.js';
 import { pollBaiduQrLogin, startBaiduQrLogin } from './baidu-qr.js';
 import { pollQuarkQrLogin, startQuarkQrLogin } from './quark-qr.js';
@@ -32,6 +32,7 @@ import {
   shareGroupCheck,
   shareGroupDelete,
   shareGroupReplace,
+  siteAnnouncementPatch,
   smartImportInput,
 } from './validation.js';
 import type { ShareLinkWatcher } from './watcher.js';
@@ -122,6 +123,7 @@ export function courseRoutes(
   embeddedOpenlist?: EmbeddedOpenlist,
   providedSmartImporter?: SmartShareImporter,
   deepLinks?: DeepLinkResolver,
+  traffic?: TrafficTracker,
 ) {
   const router = Router();
   router.get('/courses', (req, res) => {
@@ -1222,7 +1224,29 @@ export function courseRoutes(
   });
 
   router.get('/admin/analytics', (_req, res) => {
-    res.json(buildAnalyticsSummary(store.data, hub.size));
+    res.json(buildAnalyticsSummary(store.data, hub.size, traffic?.totalBytes() ?? 0));
+  });
+  router.get('/admin/announcement', (_req, res) => {
+    res.json({ announcement: getSiteAnnouncement(store.data) });
+  });
+  router.put('/admin/announcement', async (req, res) => {
+    const patch = siteAnnouncementPatch.parse(req.body);
+    const now = new Date().toISOString();
+    const announcement = await store.update(db => {
+      const current = getSiteAnnouncement(db);
+      const next = {
+        ...current,
+        ...(patch.enabled !== undefined ? { enabled: patch.enabled } : {}),
+        ...(patch.title !== undefined ? { title: patch.title } : {}),
+        ...(patch.content !== undefined ? { content: patch.content } : {}),
+        ...(patch.showMetrics !== undefined ? { showMetrics: patch.showMetrics } : {}),
+        updatedAt: now,
+      };
+      db.announcement = next;
+      return next;
+    });
+    hub.broadcast('site_updated', { announcement });
+    res.json({ ok: true, announcement });
   });
   router.get('/admin/courses', (req, res) => {
     const q = queryText(req.query.q);

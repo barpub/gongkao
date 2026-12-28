@@ -1026,3 +1026,64 @@ test('无视频纯真题/PDF 分享分支自动归入独立真题区并支持后
   await api.json(`/admin/papers/${paperId}`, { method: 'DELETE', token: admin.token });
   assert.equal((await api.json('/admin/papers', { token: admin.token })).total, 0);
 });
+
+test('网站公告后台可修改实时生效，且公开返回历史访问人数、实时在线人数、历史转存数与历史流量消耗', async t => {
+  const api = await fixture(t, {
+    ADMIN_PHONES: 'garcin',
+    ADMIN_PASSWORD: 'TestPass@2027',
+    ALLOW_OPEN_ADMIN: 'false',
+  });
+
+  // 1. 公开接口默认返回公告与四项指标
+  const init = await api.json('/site/overview');
+  assert.equal(init.announcement.enabled, true);
+  assert.equal(init.announcement.showMetrics, true);
+  assert.ok(init.announcement.title.length > 0);
+  assert.equal(typeof init.stats.totalVisitors, 'number');
+  assert.equal(typeof init.stats.onlineUsers, 'number');
+  assert.equal(typeof init.stats.totalTransfers, 'number');
+  assert.ok(init.stats.totalTrafficBytes >= 0);
+
+  // 2. 访问人数去重累加，流量消耗随响应增长
+  const v1 = await api.json('/site/visit', { method: 'POST', body: { visitorId: 'visitor-alpha-001' } });
+  assert.equal(v1.stats.totalVisitors, 1);
+  const v1Dup = await api.json('/site/visit', { method: 'POST', body: { visitorId: 'visitor-alpha-001' } });
+  assert.equal(v1Dup.stats.totalVisitors, 1);
+  const v2 = await api.json('/site/visit', { method: 'POST', body: { visitorId: 'visitor-beta-002' } });
+  assert.equal(v2.stats.totalVisitors, 2);
+  assert.ok(v2.stats.totalTrafficBytes > 0);
+
+  // 3. 未登录管理员不可修改公告
+  await api.json('/admin/announcement', {
+    method: 'PUT',
+    body: { title: '非法修改' },
+  }, 401);
+
+  // 4. 管理员修改公告后立即对前台与看板生效
+  const admin = await api.json('/auth/admin-login', {
+    method: 'POST',
+    body: { phone: 'garcin', password: 'TestPass@2027' },
+  });
+  const saved = await api.json('/admin/announcement', {
+    method: 'PUT',
+    token: admin.token,
+    body: {
+      enabled: true,
+      title: '2027 考季通知',
+      content: '今晚 22:00 新增申论冲刺班，请及时转存讲义。',
+      showMetrics: true,
+    },
+  });
+  assert.equal(saved.announcement.title, '2027 考季通知');
+  assert.equal(saved.announcement.content, '今晚 22:00 新增申论冲刺班，请及时转存讲义。');
+
+  const after = await api.json('/site/overview');
+  assert.equal(after.announcement.title, '2027 考季通知');
+  assert.equal(after.announcement.content, '今晚 22:00 新增申论冲刺班，请及时转存讲义。');
+  assert.equal(after.stats.totalVisitors, 2);
+  assert.ok(after.stats.totalTrafficBytes >= v2.stats.totalTrafficBytes);
+
+  const summary = await api.json('/admin/analytics', { token: admin.token });
+  assert.equal(summary.totals.totalVisitors, 2);
+  assert.ok(summary.totals.totalTrafficBytes > 0);
+});

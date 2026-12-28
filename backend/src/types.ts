@@ -359,6 +359,8 @@ export interface AnalyticsSummary {
     shareRedirects: number;
     handoutTransfers: number;
     noteTransfers: number;
+    totalVisitors: number;
+    totalTrafficBytes: number;
     conversionRate: number;
     onlineClients: number;
     publishedCourses: number;
@@ -369,6 +371,27 @@ export interface AnalyticsSummary {
   byProvider: Record<string, number>;
   topCourses: AnalyticsCourseStat[];
   recentEvents: AnalyticsRecentEvent[];
+}
+
+export interface SiteAnnouncement {
+  enabled: boolean;
+  title: string;
+  content: string;
+  showMetrics: boolean;
+  updatedAt?: string;
+}
+
+export interface PublicSiteStats {
+  totalVisitors: number;
+  onlineUsers: number;
+  totalTransfers: number;
+  totalTrafficBytes: number;
+  updatedAt: string;
+}
+
+export interface SiteOverviewResponse {
+  announcement: SiteAnnouncement;
+  stats: PublicSiteStats;
 }
 
 export interface FacetCount {

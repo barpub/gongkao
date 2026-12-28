@@ -1,10 +1,11 @@
 import { randomUUID } from 'node:crypto';
 import type { Request, Response } from 'express';
 import { ApiError } from './model.js';
-import type { ParseTask, ShareUpdatedEvent } from './types.js';
+import type { ParseTask, ShareUpdatedEvent, SiteAnnouncement } from './types.js';
 
 interface Events {
   share_updated: ShareUpdatedEvent;
+  site_updated: { announcement: SiteAnnouncement };
   parse_progress: {
     taskId: string;
     courseId: string;

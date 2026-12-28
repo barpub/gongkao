@@ -2,6 +2,7 @@ import React from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppProvider } from './context/AppContext';
 import { Navbar } from './components/Navbar';
+import { SiteAnnouncementBar } from './components/SiteAnnouncementBar';
 import { LoginModal } from './components/LoginModal';
 import { HomePage } from './pages/HomePage';
 import { PapersPage } from './pages/PapersPage';
@@ -16,6 +17,7 @@ export const App: React.FC = () => {
       <AppProvider>
         <div className="min-h-screen flex flex-col bg-[#F6F7F8] text-[#18191C]">
           <Navbar />
+          <SiteAnnouncementBar />
           <div className="flex-1">
             <Routes>
               <Route path="/" element={<HomePage />} />

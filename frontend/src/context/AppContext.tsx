@@ -6,7 +6,13 @@ import {
   setUnauthorizedHandler,
   subscribeShareEvents,
 } from '../services/api';
-import type { CloudProvider, ShareUpdatedEvent, UserProfile } from '../types';
+import type {
+  CloudProvider,
+  PublicSiteStats,
+  ShareUpdatedEvent,
+  SiteAnnouncement,
+  UserProfile,
+} from '../types';
 
 type ShareListener = (ev: ShareUpdatedEvent) => void;
 type ReconnectListener = () => void;
@@ -20,6 +26,9 @@ interface AppContextValue {
   configuredProviders: CloudProvider[];
   shareProviders: CloudProvider[];
   activeCloudProvider: CloudProvider;
+  siteAnnouncement: SiteAnnouncement | null;
+  siteStats: PublicSiteStats | null;
+  refreshSiteOverview: () => Promise<void>;
   refreshCloudProviders: () => Promise<void>;
   subscribeShareUpdates: (listener: ShareListener) => () => void;
   subscribeSseReconnect: (listener: ReconnectListener) => () => void;
@@ -52,6 +61,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [configuredProviders, setConfiguredProviders] = useState<CloudProvider[]>(['baidu']);
   const [shareProviders, setShareProviders] = useState<CloudProvider[]>(['baidu']);
   const [activeCloudProvider, setActiveCloudProvider] = useState<CloudProvider>('baidu');
+  const [siteAnnouncement, setSiteAnnouncement] = useState<SiteAnnouncement | null>(null);
+  const [siteStats, setSiteStats] = useState<PublicSiteStats | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [loginModalOpen, setLoginModalOpen] = useState(false);
 
@@ -67,6 +78,16 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     const t = window.setTimeout(() => setToastMsg(null), 2800);
     return () => window.clearTimeout(t);
   }, [toastMsg]);
+
+  const refreshSiteOverview = useCallback(async () => {
+    try {
+      const res = await api.getSiteOverview();
+      setSiteAnnouncement(res.announcement);
+      setSiteStats(res.stats);
+    } catch {
+      // keep previous state on transient network error
+    }
+  }, []);
 
   const refreshCloudProviders = useCallback(async () => {
     try {
@@ -119,7 +140,38 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
     void refreshUser();
     void refreshWrongCount();
     void refreshCloudProviders();
-  }, [refreshUser, refreshWrongCount, refreshCloudProviders]);
+    void refreshSiteOverview();
+    // Deduplicated unique visitor beacon per browser
+    try {
+      const key = 'kaogong_visitor_id';
+      let vid = window.localStorage.getItem(key);
+      if (!vid) {
+        vid =
+          typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+            ? crypto.randomUUID()
+            : `v-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+        window.localStorage.setItem(key, vid);
+      }
+      void api
+        .recordSiteVisit(vid)
+        .then((res) => {
+          if (res.stats) setSiteStats(res.stats);
+        })
+        .catch(() => {});
+    } catch {
+      void api.recordSiteVisit().catch(() => {});
+    }
+  }, [refreshUser, refreshWrongCount, refreshCloudProviders, refreshSiteOverview]);
+
+  // Periodically refresh live online users, transfers, and traffic stats while tab is active
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) {
+        void refreshSiteOverview();
+      }
+    }, 15_000);
+    return () => window.clearInterval(timer);
+  }, [refreshSiteOverview]);
 
   // C1 + H5 + M3: Pub-sub delivery so every share_updated event fires once without re-trigger loops.
   useEffect(() => {
@@ -131,14 +183,22 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
           listener(ev);
         }
       },
-      (connected) => setSseConnected(connected),
+      (connected) => {
+        setSseConnected(connected);
+        if (connected) void refreshSiteOverview();
+      },
       () => {
+        void refreshSiteOverview();
         for (const listener of reconnectListenersRef.current) {
           listener();
         }
+      },
+      (announcement) => {
+        setSiteAnnouncement(announcement);
+        void refreshSiteOverview();
       }
     );
-  }, [showToast]);
+  }, [showToast, refreshCloudProviders, refreshSiteOverview]);
 
   const subscribeShareUpdates = useCallback((listener: ShareListener) => {
     shareListenersRef.current.add(listener);
@@ -232,6 +292,9 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         configuredProviders,
         shareProviders,
         activeCloudProvider,
+        siteAnnouncement,
+        siteStats,
+        refreshSiteOverview,
         refreshCloudProviders,
         subscribeShareUpdates,
         subscribeSseReconnect,

@@ -98,6 +98,15 @@ export const analyticsEvent = z.object({
   episodeId: text.optional(),
   provider: z.string().trim().max(32).optional(),
 });
+export const siteVisitInput = z.object({
+  visitorId: z.string().trim().min(6).max(128).optional(),
+});
+export const siteAnnouncementPatch = z.strictObject({
+  enabled: z.boolean().optional(),
+  title: z.string().trim().min(1).max(80).optional(),
+  content: z.string().trim().max(2000).optional(),
+  showMetrics: z.boolean().optional(),
+});
 
 const option = z.object({ key: z.enum(['A', 'B', 'C', 'D']), text: longText });
 export const options = z.array(option).length(4).refine(values => new Set(values.map(o => o.key)).size === values.length);

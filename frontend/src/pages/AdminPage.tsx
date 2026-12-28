@@ -10,6 +10,7 @@ import {
   EyeOff,
   Link2,
   Lock,
+  Megaphone,
   Pin,
   Play,
   Plus,
@@ -24,7 +25,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-react';
-import { api, setAuthToken } from '../services/api';
+import { api, formatBytes, setAuthToken } from '../services/api';
 import { useApp } from '../context/AppContext';
 import {
   CLOUD_PROVIDER_META,
@@ -70,7 +71,7 @@ const EVENT_TYPE_META: Record<string, { label: string; cls: string }> = {
 
 export const AdminPage: React.FC = () => {
   const navigate = useNavigate();
-  const { user, refreshUser, showToast, subscribeShareUpdates, subscribeSseReconnect } = useApp();
+  const { user, refreshUser, refreshSiteOverview, showToast, subscribeShareUpdates, subscribeSseReconnect } = useApp();
 
   const [tab, setTab] = useState<'analytics' | 'sources' | 'papers' | 'cloud' | 'import' | 'calibrate' | 'tasks' | 'feedback'>('analytics');
   const [adminLocked, setAdminLocked] = useState(false);
@@ -80,6 +81,12 @@ export const AdminPage: React.FC = () => {
   const [loggingIn, setLoggingIn] = useState(false);
 
   const [analytics, setAnalytics] = useState<AnalyticsSummary | null>(null);
+  const [annEnabled, setAnnEnabled] = useState(true);
+  const [annTitle, setAnnTitle] = useState('站点公告');
+  const [annContent, setAnnContent] = useState('');
+  const [annShowMetrics, setAnnShowMetrics] = useState(true);
+  const [annUpdatedAt, setAnnUpdatedAt] = useState<string | undefined>(undefined);
+  const [savingAnn, setSavingAnn] = useState(false);
   const [cloudCfg, setCloudCfg] = useState<CloudConfigView | null>(null);
   const [embeddedOl, setEmbeddedOl] = useState<EmbeddedOpenlistStatus | null>(null);
   const [shareGroups, setShareGroups] = useState<ShareLinkGroup[]>([]);
@@ -192,7 +199,7 @@ export const AdminPage: React.FC = () => {
   const loadAll = useCallback(async () => {
     setRefreshing(true);
     try {
-      const [aRes, cRes, tRes, cfgRes, olRes, grpRes, dailyRes, papersRes, fbRes, wholeRes] = await Promise.all([
+      const [aRes, cRes, tRes, cfgRes, olRes, grpRes, dailyRes, papersRes, fbRes, wholeRes, annRes] = await Promise.all([
         api.getAdminAnalytics(),
         api.listAdminCourses(),
         api.listTasks(),
@@ -203,10 +210,18 @@ export const AdminPage: React.FC = () => {
         api.listAdminPapers().catch(() => null),
         api.listAdminFeedback().catch(() => null),
         api.getWholeSiteCalibrationStatus().catch(() => null),
+        api.getAdminAnnouncement().catch(() => null),
       ]);
       setAdminLocked(false);
       setLockReason('');
       setAnalytics(aRes);
+      if (annRes?.announcement) {
+        setAnnEnabled(annRes.announcement.enabled);
+        setAnnTitle(annRes.announcement.title);
+        setAnnContent(annRes.announcement.content);
+        setAnnShowMetrics(annRes.announcement.showMetrics);
+        setAnnUpdatedAt(annRes.announcement.updatedAt);
+      }
       setCourses(cRes.items);
       setTasks(tRes.items);
       setCloudCfg(cfgRes.config);
@@ -415,6 +430,30 @@ export const AdminPage: React.FC = () => {
       showToast((e as Error).message);
     } finally {
       setSyncingId(null);
+    }
+  };
+
+  const handleSaveAnnouncement = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingAnn(true);
+    try {
+      const res = await api.updateAdminAnnouncement({
+        enabled: annEnabled,
+        title: annTitle.trim() || '站点公告',
+        content: annContent.trim(),
+        showMetrics: annShowMetrics,
+      });
+      setAnnEnabled(res.announcement.enabled);
+      setAnnTitle(res.announcement.title);
+      setAnnContent(res.announcement.content);
+      setAnnShowMetrics(res.announcement.showMetrics);
+      setAnnUpdatedAt(res.announcement.updatedAt);
+      await refreshSiteOverview();
+      showToast('网站公告已保存，并已实时推送到全站在线访客！');
+    } catch (err) {
+      showToast((err as Error).message);
+    } finally {
+      setSavingAnn(false);
     }
   };
 
@@ -1125,8 +1164,26 @@ export const AdminPage: React.FC = () => {
       {/* Tab 1: 可视化数据看板（观看视频点击量 + 转存量） */}
       {tab === 'analytics' && analytics && (
         <div className="space-y-4">
-          {/* 4 张核心 KPI 卡片 */}
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+          {/* 核心 KPI 卡片 */}
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6 gap-3.5">
+            <div className="rounded-2xl bg-white border border-[#E3E5E7] p-4 shadow-xs space-y-1.5">
+              <div className="text-[#61666D]">历史访问人数</div>
+              <div className="text-2xl font-bold font-mono text-[#00AEEC]">
+                {analytics.totals.totalVisitors.toLocaleString()}
+              </div>
+              <div className="text-[11px] text-[#9499A0]">
+                当前实时在线 {analytics.totals.onlineClients.toLocaleString()} 人
+              </div>
+            </div>
+
+            <div className="rounded-2xl bg-white border border-[#E3E5E7] p-4 shadow-xs space-y-1.5">
+              <div className="text-[#61666D]">历史流量消耗量</div>
+              <div className="text-2xl font-bold font-mono text-indigo-600">
+                {formatBytes(analytics.totals.totalTrafficBytes)}
+              </div>
+              <div className="text-[11px] text-[#9499A0]">实时统计并自动落盘持久化</div>
+            </div>
+
             <div className="rounded-2xl bg-white border border-[#E3E5E7] p-4 shadow-xs space-y-1.5">
               <div className="text-[#61666D]">累计点击观看视频</div>
               <div className="text-2xl font-bold font-mono text-[#00AEEC]">
@@ -1165,6 +1222,116 @@ export const AdminPage: React.FC = () => {
               </div>
             </div>
           </div>
+
+          {/* 网站公告管理（支持实时修改并推送至全站前台公告栏） */}
+          <form
+            id="announcement"
+            onSubmit={handleSaveAnnouncement}
+            className="rounded-2xl bg-white border border-[#E3E5E7] p-5 shadow-xs space-y-4"
+          >
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[#E3E5E7]/70">
+              <div className="flex items-center gap-2">
+                <span className="w-7 h-7 rounded-lg bg-[#FB7299]/15 text-[#FB7299] flex items-center justify-center">
+                  <Megaphone className="w-4 h-4" />
+                </span>
+                <div>
+                  <h2 className="font-bold text-sm text-[#18191C]">网站顶部公告与实时数据展示配置</h2>
+                  <p className="text-[11px] text-[#9499A0]">
+                    修改后点击保存立即全站热生效（通过 SSE 实时推送，访客无需刷新即可看到最新公告）
+                    {annUpdatedAt ? ` · 上次更新：${new Date(annUpdatedAt).toLocaleString()}` : ''}
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-4">
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-medium text-[#18191C]">
+                  <input
+                    type="checkbox"
+                    checked={annEnabled}
+                    onChange={(e) => setAnnEnabled(e.target.checked)}
+                    className="accent-[#FB7299]"
+                  />
+                  <span>前台开启公告栏</span>
+                </label>
+                <label className="inline-flex items-center gap-1.5 cursor-pointer select-none font-medium text-[#18191C]">
+                  <input
+                    type="checkbox"
+                    checked={annShowMetrics}
+                    onChange={(e) => setAnnShowMetrics(e.target.checked)}
+                    className="accent-[#00AEEC]"
+                  />
+                  <span>显示历史访问 / 实时在线 / 历史转存 / 历史流量</span>
+                </label>
+              </div>
+            </div>
+
+            <div className="grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] gap-3">
+              <div className="space-y-1">
+                <label className="font-semibold text-[#18191C]">公告徽章标题</label>
+                <input
+                  type="text"
+                  maxLength={80}
+                  value={annTitle}
+                  onChange={(e) => setAnnTitle(e.target.value)}
+                  placeholder="例如：站点公告 / 维护通知"
+                  className="w-full rounded-lg bg-[#F6F7F8] border border-[#E3E5E7] focus:border-[#FB7299] focus:bg-white px-3 py-2 outline-none"
+                />
+              </div>
+              <div className="space-y-1">
+                <label className="font-semibold text-[#18191C]">公告正文内容（支持换行，最多 2000 字）</label>
+                <textarea
+                  rows={2}
+                  maxLength={2000}
+                  value={annContent}
+                  onChange={(e) => setAnnContent(e.target.value)}
+                  placeholder="输入要展示给全站考生的公告内容..."
+                  className="w-full rounded-lg bg-[#F6F7F8] border border-[#E3E5E7] focus:border-[#00AEEC] focus:bg-white px-3 py-2 outline-none leading-relaxed"
+                />
+              </div>
+            </div>
+
+            {/* 实时效果预览 */}
+            <div className="rounded-xl border border-[#FB7299]/25 bg-gradient-to-r from-[#FFF5F8] via-white to-[#F2FBFF] px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+              <div className="flex items-center gap-2 min-w-0 flex-1">
+                <span className="px-2 py-0.5 rounded-full bg-[#FB7299] text-white font-semibold shrink-0">
+                  {annTitle.trim() || '站点公告'}
+                </span>
+                <span className="text-[#18191C] truncate">
+                  {annEnabled ? annContent.trim() || '（仅展示右侧实时数据）' : '（当前已关闭前台公告栏）'}
+                </span>
+              </div>
+              {annShowMetrics && (
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] shrink-0">
+                  <span className="px-2 py-0.5 rounded-full bg-[#00AEEC]/10 text-[#0077A8] font-medium">
+                    历史访问 <strong className="font-mono">{analytics.totals.totalVisitors.toLocaleString()}</strong> 人
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 font-medium">
+                    实时在线 <strong className="font-mono">{analytics.totals.onlineClients.toLocaleString()}</strong> 人
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-[#FB7299]/10 text-[#D63C6B] font-medium">
+                    历史转存{' '}
+                    <strong className="font-mono">
+                      {(analytics.totals.handoutTransfers + analytics.totals.noteTransfers).toLocaleString()}
+                    </strong>{' '}
+                    次
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-medium">
+                    历史流量 <strong className="font-mono">{formatBytes(analytics.totals.totalTrafficBytes)}</strong>
+                  </span>
+                </div>
+              )}
+            </div>
+
+            <div className="flex justify-end">
+              <button
+                type="submit"
+                disabled={savingAnn}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[#FB7299] hover:opacity-90 disabled:opacity-50 text-white font-semibold transition-opacity"
+              >
+                <Save className="w-3.5 h-3.5" />
+                <span>{savingAnn ? '保存推送中...' : '保存公告并实时推送全站'}</span>
+              </button>
+            </div>
+          </form>
 
           {/* 趋势柱状图 + 网盘转存渠道分布 */}
           <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,2fr)_minmax(0,1fr)] gap-4">

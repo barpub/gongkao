@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
-  AnalyticsRecentEvent, BaiduM3u8Quality, CloudProvider, Course, ExamNote, ExamPaperCollection, FeedbackItem, HandoutLink, ParseTask, PlaybackMode, ShareSource, UserProfile, WatchHistoryItem, WrongQuestionItem,
+  AnalyticsRecentEvent, BaiduM3u8Quality, CloudProvider, Course, ExamNote, ExamPaperCollection, FeedbackItem, HandoutLink, ParseTask, PlaybackMode, ShareSource, SiteAnnouncement, UserProfile, WatchHistoryItem, WrongQuestionItem,
 } from './types.js';
 
 export interface CloudConfigRecord {
@@ -32,7 +32,10 @@ export interface AnalyticsStore {
     shareRedirects: number;
     handoutTransfers: number;
     noteTransfers: number;
+    totalVisitors?: number;
+    trafficBytes?: number;
   };
+  visitorHashes?: string[];
   daily: Record<string, { videoClicks: number; handoutTransfers: number; noteTransfers: number }>;
   byProvider: Record<string, number>;
   byCourse: Record<string, { videoClicks: number; handoutTransfers: number }>;
@@ -78,6 +81,7 @@ export interface Database {
   accounts: Account[];
   analytics?: AnalyticsStore;
   cloudConfig?: CloudConfigRecord;
+  announcement?: SiteAnnouncement;
   feedbacks?: FeedbackItem[];
 }
 

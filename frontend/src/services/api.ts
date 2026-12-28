@@ -18,10 +18,13 @@ import type {
   PaperFilesResponse,
   ParseTask,
   PlaybackMode,
+  PublicSiteStats,
   ShareLinkGroup,
   ShareSource,
   ShareUpdatedEvent,
   ShenlunMaterialPage,
+  SiteAnnouncement,
+  SiteOverviewResponse,
   StreamInfo,
   UserProfile,
   WatchHistoryItem,
@@ -478,6 +481,31 @@ export const api = {
     );
   },
 
+  // Site Announcement & Live Public Stats
+  getSiteOverview() {
+    return request<SiteOverviewResponse>('/api/site/overview');
+  },
+  recordSiteVisit(visitorId?: string) {
+    return request<{ ok: boolean; stats: PublicSiteStats }>('/api/site/visit', {
+      method: 'POST',
+      body: JSON.stringify(visitorId ? { visitorId } : {}),
+    });
+  },
+  getAdminAnnouncement() {
+    return request<{ announcement: SiteAnnouncement }>('/api/admin/announcement');
+  },
+  updateAdminAnnouncement(payload: {
+    enabled?: boolean;
+    title?: string;
+    content?: string;
+    showMetrics?: boolean;
+  }) {
+    return request<{ ok: boolean; announcement: SiteAnnouncement }>('/api/admin/announcement', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    });
+  },
+
   // Admin: Cloud Config (OpenList + Baidu M3U8 + 5大网盘融合配置), Analytics, Live Course Control & Calibration
   getCloudConfig() {
     return request<{ config: CloudConfigView }>('/api/admin/cloud-config');
@@ -859,7 +887,8 @@ export const api = {
 export function subscribeShareEvents(
   onShareUpdated: (ev: ShareUpdatedEvent) => void,
   onStatusChange?: (connected: boolean) => void,
-  onReconnect?: () => void
+  onReconnect?: () => void,
+  onSiteUpdated?: (announcement: SiteAnnouncement) => void
 ): () => void {
   let es: EventSource | null = null;
   let retryTimer: number | null = null;
@@ -900,6 +929,16 @@ export function subscribeShareEvents(
         // ignore malformed event
       }
     });
+    es.addEventListener('site_updated', (e) => {
+      const me = e as MessageEvent;
+      if (me.lastEventId) lastEventId = me.lastEventId;
+      try {
+        const data = JSON.parse(me.data) as { announcement?: SiteAnnouncement };
+        if (data.announcement) onSiteUpdated?.(data.announcement);
+      } catch {
+        // ignore malformed event
+      }
+    });
     es.onerror = () => {
       onStatusChange?.(false);
       es?.close();
@@ -923,4 +962,16 @@ export function formatTime(sec: number): string {
   const m = Math.floor(safe / 60);
   const s = safe % 60;
   return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+}
+
+export function formatBytes(bytes: number): string {
+  const safe = Math.max(0, Number.isFinite(bytes) ? bytes : 0);
+  if (safe < 1024) return `${Math.round(safe)} B`;
+  const kb = safe / 1024;
+  if (kb < 1024) return `${kb.toFixed(1)} KB`;
+  const mb = kb / 1024;
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  const gb = mb / 1024;
+  if (gb < 1024) return `${gb.toFixed(2)} GB`;
+  return `${(gb / 1024).toFixed(2)} TB`;
 }

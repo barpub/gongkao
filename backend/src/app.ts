@@ -5,7 +5,7 @@ import { gzipSync } from 'node:zlib';
 import express, { type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
 import { createAdapters } from './adapters/index.js';
-import { analyticsRoutes } from './analytics.js';
+import { analyticsRoutes, TrafficTracker } from './analytics.js';
 import { authRoutes } from './auth.js';
 import { RuntimeCloudConfig } from './cloud-config.js';
 import { initialDatabase } from './content/seed.js';
@@ -58,6 +58,7 @@ export async function createApp(options: Options = {}) {
   const smartImporter = new SmartShareImporter(store, adapters, hub, cloudConfig);
   const watcher = new ShareLinkWatcher(store, adapters, hub, smartImporter, env);
   const deepLinks = new DeepLinkResolver(cloudConfig);
+  const traffic = new TrafficTracker(store);
   const transfers = new Transfers(adapters, env, deepLinks);
   const stream = new StreamProxy(store, adapters, env, cloudConfig, deepLinks);
   const app = express();
@@ -66,6 +67,7 @@ export async function createApp(options: Options = {}) {
   }
   app.disable('x-powered-by');
   app.disable('etag');
+  app.use(traffic.middleware());
   app.use('/api', (req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
     const ae = String(req.headers['accept-encoding'] || '');
@@ -128,8 +130,8 @@ export async function createApp(options: Options = {}) {
   app.get('/api/stream/hls-seg', async (req, res) => stream.pipeHlsSegment(req, res));
   app.use('/api',
     authRoutes(store, env),
-    analyticsRoutes(store),
-    courseRoutes(store, watcher, hub, env, cloudConfig, adapters, stream, embeddedOpenlist, smartImporter, deepLinks),
+    analyticsRoutes(store, hub, traffic),
+    courseRoutes(store, watcher, hub, env, cloudConfig, adapters, stream, embeddedOpenlist, smartImporter, deepLinks, traffic),
     studyRoutes(store),
     noteRoutes(store, transfers),
     transfers.routes(store),
@@ -166,6 +168,7 @@ export async function createApp(options: Options = {}) {
       transfers.close();
       await watcher.stop();
       await embeddedOpenlist.stop();
+      await traffic.close();
       await store.drain();
     },
   };
