@@ -135,7 +135,7 @@ export const DownloadsPage: React.FC = () => {
                     <div>
                       <h3 className="text-base font-bold text-[#18191C]">{meta.title}</h3>
                       <p className="text-xs text-[#0077A8] font-medium mt-0.5">
-                        {meta.subtitle} · {formatBytes(pkg.size)}
+                        {meta.subtitle} · {formatBytes(pkg.size)}{pkg.version && ' · v' + pkg.version}
                       </p>
                     </div>
 
@@ -144,7 +144,7 @@ export const DownloadsPage: React.FC = () => {
                     {meta.installCmd && (
                       <div className="rounded-lg bg-[#F6F7F8] border border-[#E3E5E7] px-2.5 py-2 flex items-center gap-2">
                         <Terminal className="w-3.5 h-3.5 text-[#61666D] shrink-0" />
-                        <code ref={commandRef} className="text-[11px] text-[#18191C] break-all flex-1">{meta.installCmd}</code>
+                        <code ref={commandRef} className="min-w-0 flex-1 text-[11px] text-[#18191C] text-balance [overflow-wrap:anywhere]">{meta.installCmd}</code>
                         <button
                           type="button"
                           onClick={copyCommand}

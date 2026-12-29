@@ -12,5 +12,8 @@ openlist/openlist.exe
 openlist/data/
 downloads/*.apk
 downloads/*.deb
+downloads/*.apk.json
+downloads/*.deb.json
+downloads/*.tmp
 client/android/app/*.jks
 client/android/key.properties

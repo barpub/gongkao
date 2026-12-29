@@ -103,11 +103,13 @@ class AndroidVideo extends StatefulWidget {
     super.key,
     required this.playback,
     required this.toggleFullscreen,
+    required this.toggleFullscreenPractice,
     required this.fullscreen,
+    required this.fullscreenPractice,
   });
   final AndroidPlayback playback;
-  final VoidCallback toggleFullscreen;
-  final bool fullscreen;
+  final VoidCallback toggleFullscreen, toggleFullscreenPractice;
+  final bool fullscreen, fullscreenPractice;
   @override
   State<AndroidVideo> createState() => _AndroidVideoState();
 }
@@ -204,41 +206,78 @@ class _AndroidVideoState extends State<AndroidVideo> {
                     child: Row(
                       children: [
                         const SizedBox(width: 10),
-                        Text(
-                          clock(position.toInt()),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
+                        if (playback.waiting && total <= 0) ...[
+                          const Text(
+                            '加载中',
+                            style: TextStyle(
+                              color: Colors.white70,
+                              fontSize: 12,
+                            ),
                           ),
-                        ),
-                        Expanded(
-                          child: Slider(
-                            value: total > 0
-                                ? (position / total).clamp(0, 1)
-                                : 0,
-                            activeColor: Colors.lightBlueAccent,
-                            inactiveColor: Colors.white38,
-                            onChanged: total > 0
-                                ? (ratio) =>
-                                      setState(() => dragging = ratio * total)
-                                : null,
-                            onChangeEnd: (ratio) {
-                              unawaited(
-                                playback.command(
-                                  'seek',
-                                  seconds: (ratio * total).round(),
-                                ),
-                              );
-                              setState(() => dragging = null);
-                              hideLater();
-                            },
+                          const SizedBox(width: 10),
+                          const Expanded(
+                            child: ClipRRect(
+                              borderRadius: BorderRadius.all(
+                                Radius.circular(4),
+                              ),
+                              child: LinearProgressIndicator(
+                                minHeight: 4,
+                                backgroundColor: Colors.white24,
+                                color: Colors.lightBlueAccent,
+                              ),
+                            ),
                           ),
-                        ),
-                        Text(
-                          clock(playback.duration),
-                          style: const TextStyle(
-                            color: Colors.white,
-                            fontSize: 12,
+                          const SizedBox(width: 8),
+                        ] else ...[
+                          Text(
+                            clock(position.toInt()),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
+                          ),
+                          Expanded(
+                            child: Slider(
+                              value: total > 0
+                                  ? (position / total).clamp(0, 1)
+                                  : 0,
+                              activeColor: Colors.lightBlueAccent,
+                              inactiveColor: Colors.white38,
+                              onChanged: total > 0
+                                  ? (ratio) =>
+                                        setState(() => dragging = ratio * total)
+                                  : null,
+                              onChangeEnd: (ratio) {
+                                unawaited(
+                                  playback.command(
+                                    'seek',
+                                    seconds: (ratio * total).round(),
+                                  ),
+                                );
+                                setState(() => dragging = null);
+                                hideLater();
+                              },
+                            ),
+                          ),
+                          Text(
+                            clock(playback.duration),
+                            style: const TextStyle(
+                              color: Colors.white,
+                              fontSize: 12,
+                            ),
+                          ),
+                        ],
+                        IconButton(
+                          tooltip: widget.fullscreenPractice ? '切回小屏刷题' : '全屏分栏刷题',
+                          onPressed: widget.toggleFullscreenPractice,
+                          icon: Icon(
+                            widget.fullscreenPractice
+                                ? Icons.picture_in_picture_alt_outlined
+                                : Icons.view_sidebar_outlined,
+                            color: widget.fullscreenPractice
+                                ? const Color(0xffff9bb8)
+                                : Colors.white,
+                            size: 20,
                           ),
                         ),
                         IconButton(

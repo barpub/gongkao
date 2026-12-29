@@ -57,6 +57,7 @@ flutter {
 
 dependencies {
     val media3 = "1.9.1"
+    implementation("androidx.core:core-ktx:1.17.0")
     implementation("androidx.media3:media3-exoplayer:$media3")
     implementation("androidx.media3:media3-exoplayer-hls:$media3")
 }

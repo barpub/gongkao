@@ -156,6 +156,9 @@ export interface ClientDownload {
   platform: 'android-arm64' | 'android-arm' | 'linux-x64';
   url: string;
   size: number;
+  version?: string;
+  buildNumber?: number;
+  sha256?: string;
 }
 
 export interface StreamInfo {

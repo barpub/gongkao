@@ -25,11 +25,26 @@ try {
     if (-not (Test-Path -LiteralPath $keystore)) { throw 'Restore android/app/kaogong-release.jks before rebuilding.' }
     flutter build apk --release --split-per-abi --target-platform android-arm64,android-arm
     if ($LASTEXITCODE -ne 0) { throw 'Android build failed' }
+    $release = Get-Content -LiteralPath 'build/app/outputs/apk/release/output-metadata.json' -Raw | ConvertFrom-Json
     New-Item -Path $releaseDir -ItemType Directory -Force | Out-Null
     foreach ($abi in @('arm64-v8a', 'armeabi-v7a')) {
         $destination = Join-Path $releaseDir "kaogong-$abi.apk"
-        Copy-Item -LiteralPath "build/app/outputs/flutter-apk/app-$abi-release.apk" -Destination "$destination.tmp"
+        $apk = $release.elements | Where-Object { $_.outputFile -eq "app-$abi-release.apk" }
+        if (-not $apk -or -not $apk.versionCode -or $apk.versionName -notmatch '^\d+\.\d+\.\d+$') {
+            throw "Release metadata missing or invalid for $abi"
+        }
+        Copy-Item -LiteralPath (Join-Path 'build/app/outputs/flutter-apk' $apk.outputFile) -Destination "$destination.tmp"
+        # Split APKs have different installed version codes even for the same Flutter build.
+        $metadata = [ordered]@{
+            platform = if ($abi.StartsWith('arm64')) { 'android-arm64' } else { 'android-arm' }
+            version = $apk.versionName
+            buildNumber = $apk.versionCode
+            size = (Get-Item -LiteralPath "$destination.tmp").Length
+            sha256 = (Get-FileHash -LiteralPath "$destination.tmp" -Algorithm SHA256).Hash.ToLowerInvariant()
+        }
+        $metadata | ConvertTo-Json -Compress | Set-Content -LiteralPath "$destination.json.tmp" -Encoding Ascii
         Move-Item -LiteralPath "$destination.tmp" -Destination $destination -Force
+        Move-Item -LiteralPath "$destination.json.tmp" -Destination "$destination.json" -Force
     }
 } finally {
     Pop-Location

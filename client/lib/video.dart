@@ -21,15 +21,20 @@ class LessonVideo extends StatefulWidget {
     required this.onPause,
     required this.onComplete,
     required this.toggleFullscreen,
+    required this.toggleFullscreenPractice,
     required this.fullscreen,
+    required this.fullscreenPractice,
   });
   final SiteApi api;
   final String courseId;
   final Episode episode;
   final int startAt;
   final void Function(int time, int duration) onPosition;
-  final VoidCallback onPause, onComplete, toggleFullscreen;
-  final bool fullscreen;
+  final VoidCallback onPause,
+      onComplete,
+      toggleFullscreen,
+      toggleFullscreenPractice;
+  final bool fullscreen, fullscreenPractice;
 
   @override
   State<LessonVideo> createState() => LessonVideoState();
@@ -419,7 +424,9 @@ class LessonVideoState extends State<LessonVideo> with WidgetsBindingObserver {
       return AndroidVideo(
         playback: _android!,
         fullscreen: widget.fullscreen,
+        fullscreenPractice: widget.fullscreenPractice,
         toggleFullscreen: widget.toggleFullscreen,
+        toggleFullscreenPractice: widget.toggleFullscreenPractice,
       );
     }
     if (_controller == null || _info == null) {
@@ -503,6 +510,43 @@ class LessonVideoState extends State<LessonVideo> with WidgetsBindingObserver {
                       ),
                     ),
                   ),
+                TextButton.icon(
+                  style: TextButton.styleFrom(
+                    foregroundColor: widget.fullscreenPractice
+                        ? const Color(0xffff9bb8)
+                        : Colors.white,
+                    padding: const EdgeInsets.symmetric(horizontal: 8),
+                    minimumSize: const Size(0, 32),
+                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                  ),
+                  onPressed: widget.toggleFullscreenPractice,
+                  icon: Icon(
+                    widget.fullscreenPractice
+                        ? Icons.picture_in_picture_alt_outlined
+                        : Icons.view_sidebar_outlined,
+                    size: 16,
+                  ),
+                  label: Text(
+                    widget.fullscreenPractice ? '小屏刷题' : '全屏刷题',
+                    style: const TextStyle(fontSize: 12),
+                  ),
+                ),
+                IconButton(
+                  tooltip: widget.fullscreen ? '退出全屏' : '纯全屏',
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints.tightFor(
+                    width: 34,
+                    height: 34,
+                  ),
+                  onPressed: widget.toggleFullscreen,
+                  icon: Icon(
+                    widget.fullscreen
+                        ? Icons.fullscreen_exit
+                        : Icons.fullscreen,
+                    color: Colors.white,
+                    size: 20,
+                  ),
+                ),
                 if (_info!['shareDeepUrl'] != null)
                   IconButton(
                     tooltip: '打开视频目录',

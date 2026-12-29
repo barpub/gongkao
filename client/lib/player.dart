@@ -1,13 +1,17 @@
 import 'dart:async';
+import 'dart:io';
 import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import 'api.dart';
 import 'models.dart';
 import 'practice.dart';
 import 'video.dart';
 import 'widgets.dart';
+
+enum PlayerViewMode { compact, fullscreenPractice, fullscreenVideo }
 
 class CoursePlayer extends StatefulWidget {
   const CoursePlayer({
@@ -32,6 +36,7 @@ class _CoursePlayerState extends State<CoursePlayer> {
   int generation = 0, resumeAt = 0;
   String? error, selecting;
   bool autoNext = true;
+  bool immersive = false;
   final query = TextEditingController();
 
   @override
@@ -223,18 +228,26 @@ class _CoursePlayerState extends State<CoursePlayer> {
   Widget build(BuildContext context) {
     final active = episode;
     return Scaffold(
-      backgroundColor: Colors.white,
-      appBar: AppBar(
-        titleSpacing: 0,
-        title: Text(
-          title,
-          maxLines: 1,
-          overflow: TextOverflow.ellipsis,
-          style: const TextStyle(fontSize: 16, fontWeight: FontWeight.bold),
-        ),
-      ),
+      backgroundColor: immersive ? Colors.black : Colors.white,
+      appBar: immersive
+          ? null
+          : AppBar(
+              titleSpacing: 0,
+              title: Text(
+                title,
+                maxLines: 1,
+                overflow: TextOverflow.ellipsis,
+                style: const TextStyle(
+                  fontSize: 16,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
       body: SafeArea(
-        top: false,
+        top: !immersive,
+        bottom: !immersive,
+        left: !immersive,
+        right: !immersive,
         child: error != null
             ? EmptyState(error!, action: loadCourse)
             : active == null
@@ -248,6 +261,11 @@ class _CoursePlayerState extends State<CoursePlayer> {
                 initialTime: resumeAt,
                 playlist: episodes(),
                 next: next,
+                onImmersiveChanged: (value) {
+                  if (immersive != value) {
+                    setState(() => immersive = value);
+                  }
+                },
               ),
       ),
     );
@@ -264,6 +282,7 @@ class _Lesson extends StatefulWidget {
     required this.initialTime,
     required this.playlist,
     required this.next,
+    required this.onImmersiveChanged,
   });
   final SiteApi api;
   final String courseId, provider;
@@ -271,6 +290,7 @@ class _Lesson extends StatefulWidget {
   final int initialTime;
   final Widget playlist;
   final VoidCallback next;
+  final ValueChanged<bool> onImmersiveChanged;
   @override
   State<_Lesson> createState() => _LessonState();
 }
@@ -281,8 +301,52 @@ class _LessonState extends State<_Lesson> with WidgetsBindingObserver {
   late int position, duration, lastReported;
   late final Timer timer;
   late final String? viewer;
-  bool fullscreen = false;
+  PlayerViewMode viewMode = PlayerViewMode.compact;
   Future<void> saving = Future.value();
+
+  void _applySystemUi(PlayerViewMode mode) {
+    final isImmersive = mode != PlayerViewMode.compact;
+    unawaited(
+      SystemChrome.setEnabledSystemUIMode(
+        isImmersive ? SystemUiMode.immersiveSticky : SystemUiMode.edgeToEdge,
+      ),
+    );
+    if (Platform.isAndroid) {
+      unawaited(
+        SystemChrome.setPreferredOrientations(
+          isImmersive
+              ? const [
+                  DeviceOrientation.landscapeLeft,
+                  DeviceOrientation.landscapeRight,
+                ]
+              : const [],
+        ),
+      );
+    }
+  }
+
+  void setViewMode(PlayerViewMode next) {
+    if (viewMode == next) return;
+    setState(() => viewMode = next);
+    widget.onImmersiveChanged(next != PlayerViewMode.compact);
+    _applySystemUi(next);
+  }
+
+  void toggleFullscreenPractice() {
+    setViewMode(
+      viewMode == PlayerViewMode.fullscreenPractice
+          ? PlayerViewMode.compact
+          : PlayerViewMode.fullscreenPractice,
+    );
+  }
+
+  void toggleFullscreenVideo() {
+    setViewMode(
+      viewMode == PlayerViewMode.fullscreenVideo
+          ? PlayerViewMode.compact
+          : PlayerViewMode.fullscreenVideo,
+    );
+  }
 
   @override
   void initState() {
@@ -340,6 +404,12 @@ class _LessonState extends State<_Lesson> with WidgetsBindingObserver {
 
   @override
   void dispose() {
+    if (viewMode != PlayerViewMode.compact) {
+      _applySystemUi(PlayerViewMode.compact);
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        widget.onImmersiveChanged(false);
+      });
+    }
     WidgetsBinding.instance.removeObserver(this);
     timer.cancel();
     persist();
@@ -349,19 +419,31 @@ class _LessonState extends State<_Lesson> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) => LayoutBuilder(
     builder: (context, box) {
+      final isFullscreenVideo = viewMode == PlayerViewMode.fullscreenVideo;
+      final isFullscreenPractice =
+          viewMode == PlayerViewMode.fullscreenPractice;
       final wide =
           box.maxWidth >= 780 ||
           (box.maxWidth >= 600 && box.maxWidth > box.maxHeight * 1.5);
       final keyboard = MediaQuery.viewInsetsOf(context).bottom > 0;
-      final videoWidth = wide && !fullscreen
-          ? box.maxWidth * .56
+
+      // 全屏刷题模式下，右侧独立刷题面板并排显示且绝不遮挡左侧放大视频
+      final splitPracticeWidth = isFullscreenPractice
+          ? math.min(math.max(box.maxWidth * 0.38, 280.0), 440.0)
+          : (wide ? box.maxWidth * 0.44 : box.maxWidth);
+      final sideBySide = isFullscreenPractice || (wide && !isFullscreenVideo);
+
+      final videoWidth = isFullscreenVideo
+          ? box.maxWidth
+          : sideBySide
+          ? math.max(220.0, box.maxWidth - splitPracticeWidth)
           : box.maxWidth;
-      final videoHeight = math.min(
-        videoWidth * 9 / 16 + 40,
-        box.maxHeight * (wide ? 1 : .48),
-      );
+      final videoHeight = isFullscreenVideo || sideBySide
+          ? box.maxHeight
+          : math.min(videoWidth * 9 / 16 + 40, box.maxHeight * .45);
+
       final player = SizedBox(
-        height: fullscreen ? box.maxHeight : videoHeight,
+        height: videoHeight,
         width: videoWidth,
         child: LessonVideo(
           key: videoKey,
@@ -372,97 +454,155 @@ class _LessonState extends State<_Lesson> with WidgetsBindingObserver {
           onPosition: updatePosition,
           onPause: persist,
           onComplete: widget.next,
-          fullscreen: fullscreen,
-          toggleFullscreen: () => setState(() => fullscreen = !fullscreen),
+          fullscreen: isFullscreenVideo,
+          fullscreenPractice: isFullscreenPractice,
+          toggleFullscreen: toggleFullscreenVideo,
+          toggleFullscreenPractice: toggleFullscreenPractice,
         ),
       );
       final panels = DefaultTabController(
         length: 4,
-        child: Column(
-          children: [
-            if (box.maxHeight > 400 && !keyboard)
-              Padding(
-                padding: const EdgeInsets.fromLTRB(15, 10, 15, 0),
-                child: Align(
-                  alignment: Alignment.centerLeft,
-                  child: Text(
-                    '${widget.episode.code}  ${widget.episode.title}',
-                    maxLines: 1,
-                    overflow: TextOverflow.ellipsis,
-                    style: const TextStyle(
-                      color: ink,
-                      fontSize: 15,
-                      fontWeight: FontWeight.w700,
+        child: DecoratedBox(
+          decoration: BoxDecoration(
+            color: Colors.white,
+            border: sideBySide
+                ? const Border(left: BorderSide(color: line))
+                : null,
+          ),
+          child: Column(
+            children: [
+              if (isFullscreenPractice)
+                Container(
+                  color: canvas,
+                  padding: const EdgeInsets.fromLTRB(10, 4, 6, 4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          '${widget.episode.code}  ${widget.episode.title}',
+                          maxLines: 1,
+                          overflow: TextOverflow.ellipsis,
+                          style: const TextStyle(
+                            color: ink,
+                            fontSize: 13,
+                            fontWeight: FontWeight.w700,
+                          ),
+                        ),
+                      ),
+                      TextButton.icon(
+                        style: TextButton.styleFrom(
+                          padding: const EdgeInsets.symmetric(horizontal: 8),
+                          minimumSize: const Size(0, 32),
+                          tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                        ),
+                        onPressed: () => setViewMode(PlayerViewMode.compact),
+                        icon: const Icon(
+                          Icons.picture_in_picture_alt_outlined,
+                          size: 16,
+                        ),
+                        label: const Text('小屏', style: TextStyle(fontSize: 12)),
+                      ),
+                      IconButton(
+                        tooltip: '纯全屏视频',
+                        padding: EdgeInsets.zero,
+                        constraints: const BoxConstraints.tightFor(
+                          width: 32,
+                          height: 32,
+                        ),
+                        onPressed: () =>
+                            setViewMode(PlayerViewMode.fullscreenVideo),
+                        icon: const Icon(Icons.fullscreen, size: 18),
+                      ),
+                    ],
+                  ),
+                )
+              else if (box.maxHeight > 400 && !keyboard)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(15, 10, 15, 0),
+                  child: Align(
+                    alignment: Alignment.centerLeft,
+                    child: Text(
+                      '${widget.episode.code}  ${widget.episode.title}',
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(
+                        color: ink,
+                        fontSize: 15,
+                        fontWeight: FontWeight.w700,
+                      ),
                     ),
                   ),
                 ),
-              ),
-            const TabBar(
-              labelColor: ocean,
-              indicatorColor: ocean,
-              labelPadding: EdgeInsets.zero,
-              tabs: [
-                Tab(text: '答题'),
-                Tab(text: '选集'),
-                Tab(text: '讲义'),
-                Tab(text: '笔记'),
-              ],
-            ),
-            Expanded(
-              child: TabBarView(
-                children: [
-                  PracticePanel(
-                    key: panelKey,
-                    api: widget.api,
-                    courseId: widget.courseId,
-                    episode: widget.episode,
-                    time: () => position,
-                    seek: (sec) {
-                      videoKey.currentState?.seek(sec);
-                    },
-                    pause: () => videoKey.currentState?.pause(),
-                  ),
-                  widget.playlist,
-                  Handouts(
-                    api: widget.api,
-                    courseId: widget.courseId,
-                    episode: widget.episode,
-                    provider: widget.provider,
-                  ),
-                  LessonNotes(
-                    api: widget.api,
-                    courseId: widget.courseId,
-                    episode: widget.episode,
-                    time: () => position,
-                    questionId: () => panelKey.currentState?.questionId ?? 1,
-                    seek: (sec) => videoKey.currentState?.seek(sec),
-                  ),
+              TabBar(
+                labelColor: ocean,
+                indicatorColor: ocean,
+                labelPadding: EdgeInsets.zero,
+                isScrollable: false,
+                tabs: [
+                  Tab(height: isFullscreenPractice ? 36 : 44, text: '答题'),
+                  Tab(height: isFullscreenPractice ? 36 : 44, text: '选集'),
+                  Tab(height: isFullscreenPractice ? 36 : 44, text: '讲义'),
+                  Tab(height: isFullscreenPractice ? 36 : 44, text: '笔记'),
                 ],
               ),
-            ),
-          ],
+              Expanded(
+                child: TabBarView(
+                  children: [
+                    PracticePanel(
+                      key: panelKey,
+                      api: widget.api,
+                      courseId: widget.courseId,
+                      episode: widget.episode,
+                      time: () => position,
+                      seek: (sec) {
+                        videoKey.currentState?.seek(sec);
+                      },
+                      pause: () => videoKey.currentState?.pause(),
+                    ),
+                    widget.playlist,
+                    Handouts(
+                      api: widget.api,
+                      courseId: widget.courseId,
+                      episode: widget.episode,
+                      provider: widget.provider,
+                    ),
+                    LessonNotes(
+                      api: widget.api,
+                      courseId: widget.courseId,
+                      episode: widget.episode,
+                      time: () => position,
+                      questionId: () => panelKey.currentState?.questionId ?? 1,
+                      seek: (sec) => videoKey.currentState?.seek(sec),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
         ),
       );
-      final hideVideo = keyboard && !wide && !fullscreen;
+      final hideVideo = keyboard && !sideBySide && !isFullscreenVideo;
       return PopScope(
-        canPop: !fullscreen,
+        canPop: viewMode == PlayerViewMode.compact,
         onPopInvokedWithResult: (didPop, _) {
-          if (!didPop && fullscreen) setState(() => fullscreen = false);
+          if (!didPop && viewMode != PlayerViewMode.compact) {
+            setViewMode(PlayerViewMode.compact);
+          }
         },
         child: Stack(
           children: [
             Positioned(
-              left: wide ? box.maxWidth * .56 : 0,
-              top: wide || hideVideo ? 0 : videoHeight,
+              left: sideBySide ? videoWidth : 0,
+              top: sideBySide || hideVideo ? 0 : videoHeight,
               bottom: 0,
               right: 0,
-              child: Offstage(offstage: fullscreen, child: panels),
+              child: Offstage(offstage: isFullscreenVideo, child: panels),
             ),
             Positioned(
               left: 0,
               top: 0,
               width: videoWidth,
-              height: wide || fullscreen ? box.maxHeight : videoHeight,
+              height: videoHeight,
               child: Offstage(
                 offstage: hideVideo,
                 child: ColoredBox(

@@ -1,3 +1,5 @@
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 
@@ -8,6 +10,7 @@ import 'login.dart';
 import 'models.dart';
 import 'player.dart';
 import 'records.dart';
+import 'update.dart';
 import 'widgets.dart';
 
 void main() {
@@ -129,6 +132,111 @@ class _StudyHomeState extends State<StudyHome> {
   ];
   int tab = 0;
   int refresh = 0;
+  AppUpdate? update;
+  bool checkingUpdate = false;
+  bool installingUpdate = false;
+  bool updatePromptShown = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) => checkUpdate());
+  }
+
+  Future<void> checkUpdate({bool manual = false}) async {
+    if (checkingUpdate) return;
+    setState(() => checkingUpdate = true);
+    try {
+      final next = await UpdateService.check(widget.api);
+      if (!mounted) return;
+      setState(() => update = next);
+      if (next != null && (manual || !updatePromptShown)) {
+        updatePromptShown = true;
+        await showUpdateDialog(next);
+      } else if (manual) {
+        notice(context, '当前已经是最新版本');
+      }
+    } on SiteError catch (error) {
+      if (manual && mounted) notice(context, error.message);
+    } catch (_) {
+      if (manual && mounted) notice(context, '版本检查暂时不可用');
+    } finally {
+      if (mounted) setState(() => checkingUpdate = false);
+    }
+  }
+
+  Future<void> showUpdateDialog(AppUpdate next) async {
+    if (!mounted) return;
+    await showDialog<void>(
+      context: context,
+      barrierDismissible: false,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, setDialogState) => PopScope(
+          canPop: !installingUpdate,
+          child: AlertDialog(
+            title: const Text('发现新版本'),
+            content: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  '公考智学站 ${next.version} 已发布，下载大小约 ${(next.size / 1024 / 1024).toStringAsFixed(1)} MB。',
+                ),
+                const SizedBox(height: 8),
+                const Text(
+                  '支持全屏分栏边看边刷题与小屏刷题，体验更流畅。',
+                  style: TextStyle(color: muted, fontSize: 13),
+                ),
+                if (installingUpdate) ...[
+                  const SizedBox(height: 14),
+                  const LinearProgressIndicator(),
+                  const SizedBox(height: 6),
+                  const Text(
+                    '正在下载并校验安装包，请稍候…',
+                    style: TextStyle(color: ocean, fontSize: 12),
+                  ),
+                ],
+              ],
+            ),
+            actions: [
+              TextButton(
+                onPressed: installingUpdate
+                    ? null
+                    : () => Navigator.pop(dialogContext),
+                child: const Text('稍后更新'),
+              ),
+              FilledButton(
+                onPressed: installingUpdate
+                    ? null
+                    : () async {
+                        setState(() => installingUpdate = true);
+                        setDialogState(() {});
+                        try {
+                          await UpdateService.install(next);
+                          if (mounted) {
+                            notice(
+                              context,
+                              Platform.isAndroid ? '安装确认窗口已打开' : '系统安装器已打开',
+                            );
+                          }
+                          if (dialogContext.mounted) {
+                            Navigator.pop(dialogContext);
+                          }
+                        } on SiteError catch (error) {
+                          if (mounted) notice(context, error.message);
+                        } finally {
+                          if (mounted) setState(() => installingUpdate = false);
+                          if (dialogContext.mounted) setDialogState(() {});
+                        }
+                      },
+                child: Text(installingUpdate ? '正在下载…' : '立即更新'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 
   Future<void> openLesson(String id, {String? episodeId, int? at}) async {
     await Navigator.of(context).push(
@@ -161,7 +269,12 @@ class _StudyHomeState extends State<StudyHome> {
           login: () => setState(() => tab = 4),
           refresh: refresh,
         ),
-        _ => _Account(api: api),
+        _ => _Account(
+          api: api,
+          update: update,
+          checkingUpdate: checkingUpdate,
+          onCheckUpdate: () => checkUpdate(manual: true),
+        ),
       };
       return Scaffold(
         appBar: AppBar(
@@ -212,10 +325,12 @@ class _StudyHomeState extends State<StudyHome> {
                   labelType: NavigationRailLabelType.all,
                   scrollable: true,
                   destinations: [
-                    for (final page in pages)
+                    for (var i = 0; i < pages.length; i++)
                       NavigationRailDestination(
-                        icon: Icon(page.$2),
-                        label: Text(page.$1),
+                        icon: i == 4 && update != null
+                            ? Badge(child: Icon(pages[i].$2))
+                            : Icon(pages[i].$2),
+                        label: Text(pages[i].$1),
                       ),
                   ],
                 ),
@@ -229,8 +344,13 @@ class _StudyHomeState extends State<StudyHome> {
                 selectedIndex: tab,
                 onDestinationSelected: (index) => setState(() => tab = index),
                 destinations: [
-                  for (final page in pages)
-                    NavigationDestination(icon: Icon(page.$2), label: page.$1),
+                  for (var i = 0; i < pages.length; i++)
+                    NavigationDestination(
+                      icon: i == 4 && update != null
+                          ? Badge(child: Icon(pages[i].$2))
+                          : Icon(pages[i].$2),
+                      label: pages[i].$1,
+                    ),
                 ],
               ),
       );
@@ -239,8 +359,16 @@ class _StudyHomeState extends State<StudyHome> {
 }
 
 class _Account extends StatelessWidget {
-  const _Account({required this.api});
+  const _Account({
+    required this.api,
+    required this.update,
+    required this.checkingUpdate,
+    required this.onCheckUpdate,
+  });
   final SiteApi api;
+  final AppUpdate? update;
+  final bool checkingUpdate;
+  final VoidCallback onCheckUpdate;
   @override
   Widget build(BuildContext context) => SingleChildScrollView(
     padding: const EdgeInsets.all(16),
@@ -283,6 +411,24 @@ class _Account extends StatelessWidget {
                 onChanged: api.setLowMemory,
                 title: const Text('省内存播放'),
                 subtitle: const Text('优先 360P，使用 6 MB 视频缓冲。下次进入课程生效。'),
+              ),
+            ),
+            const SizedBox(height: 12),
+            Card(
+              child: ListTile(
+                leading: const Icon(Icons.system_update_alt_rounded),
+                title: const Text('检查新版本'),
+                subtitle: Text(
+                  update == null ? '启动时自动检查客户端更新' : '发现新版本 ${update!.version}',
+                ),
+                trailing: checkingUpdate
+                    ? const SizedBox(
+                        width: 22,
+                        height: 22,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Icon(Icons.chevron_right),
+                onTap: checkingUpdate ? null : onCheckUpdate,
               ),
             ),
           ],
