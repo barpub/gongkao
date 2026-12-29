@@ -125,10 +125,13 @@ export const calibration = z.object({
   materials: z.array(material).max(100).refine(ms => new Set(ms.map(m => m.id)).size === ms.length, '资料编号重复').optional(),
 });
 
+const queryString = z.string().trim().max(1024).optional();
+
 export function queryText(value: unknown): string {
-  return z.string().trim().max(1024).optional().parse(value) ?? '';
+  return queryString.parse(value) ?? '';
 }
 
 export function matches(search: string, ...values: (string | undefined)[]): boolean {
-  return !search || values.some(value => value?.toLowerCase().includes(search.toLowerCase()));
+  const needle = search.toLowerCase();
+  return !needle || values.some(value => value?.toLowerCase().includes(needle));
 }

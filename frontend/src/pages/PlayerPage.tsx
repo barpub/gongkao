@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useParams, useSearchParams } from 'react-router-dom';
-import Hls from 'hls.js';
+import type HlsPlayer from 'hls.js';
 import {
   BookOpen,
   Check,
@@ -26,7 +26,8 @@ import { FeedbackModal } from '../components/FeedbackModal';
 import {
   CLOUD_PROVIDER_META,
   type CloudProvider,
-  type Course,
+  type PlayerCourse,
+  type PlaylistEpisode,
   type CourseQuestion,
   type Episode,
   type ExamNote,
@@ -61,11 +62,16 @@ function getNavigatorConnection(): BrowserConnection | undefined {
   return (navigator as unknown as { connection?: BrowserConnection }).connection;
 }
 
+function reduceVideoMemory() {
+  const memory = (navigator as Navigator & { deviceMemory?: number }).deviceMemory;
+  return (memory !== undefined && memory <= 4) || getNavigatorConnection()?.saveData === true;
+}
+
 function pickInitialAutoQuality(): ConcreteQuality {
+  if (reduceVideoMemory()) return 'M3U8_AUTO_360';
   const conn = getNavigatorConnection();
   if (conn) {
     if (
-      conn.saveData ||
       conn.effectiveType === 'slow-2g' ||
       conn.effectiveType === '2g' ||
       conn.effectiveType === '3g' ||
@@ -114,8 +120,9 @@ export const PlayerPage: React.FC = () => {
     refreshWrongCount,
   } = useApp();
 
-  const [course, setCourse] = useState<Course | null>(null);
-  const [activeEpId, setActiveEpId] = useState<string>(() => searchParams.get('ep') || '');
+  const [course, setCourse] = useState<PlayerCourse | null>(null);
+  const [activeEpisode, setActiveEpisode] = useState<Episode>();
+  const loadRequest = useRef<AbortController | null>(null);
   const [streamInfo, setStreamInfo] = useState<StreamInfo | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -149,6 +156,9 @@ export const PlayerPage: React.FC = () => {
   const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
   const [qualityMode, setQualityMode] = useState<QualityMode>(loadSavedQualityMode);
   const [autoQuality, setAutoQuality] = useState<ConcreteQuality>(pickInitialAutoQuality);
+  const activeQuality: ConcreteQuality = qualityMode === 'auto' ? autoQuality : qualityMode;
+  const requestedQuality = useRef(activeQuality);
+  requestedQuality.current = activeQuality;
   const [autoDowngraded, setAutoDowngraded] = useState(false);
   const qualitySwitchTimeRef = useRef<number | null>(null);
   const lastDowngradeAtRef = useRef<number>(0);
@@ -163,6 +173,9 @@ export const PlayerPage: React.FC = () => {
   const [rightTab, setRightTab] = useState<'current' | 'materials' | 'questions'>('current');
   const [quizMode, setQuizMode] = useState(true);
   const [userAnswers, setUserAnswers] = useState<Record<string, string>>({});
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const answerRequest = useRef<AbortController | null>(null);
+  const answerWrites = useRef(new Map<string, Promise<void>>());
   const [shenlunRevealed, setShenlunRevealed] = useState<Record<string, boolean>>({});
   const [masteredMap, setMasteredMap] = useState<Record<string, boolean>>({});
   const [materialPageIdx, setMaterialPageIdx] = useState(0);
@@ -196,25 +209,38 @@ export const PlayerPage: React.FC = () => {
 
   const loadCourse = useCallback(
     async (silent = false) => {
+      loadRequest.current?.abort();
+      const controller = new AbortController();
+      loadRequest.current = controller;
       if (!silent) {
         setLoading(true);
         setLoadError(null);
       }
       try {
-        const { course: loaded } = await api.getCourse(courseId);
-        setCourse(loaded);
-        setLoadError(null);
-        const wantedEp = initialEpRef.current;
-        const matched = loaded.episodes.find((ep) => ep.id === wantedEp) || loaded.episodes[0];
-        if (matched) {
-          setActiveEpId((prev) => (prev && loaded.episodes.some((e) => e.id === prev) ? prev : matched.id));
+        const { course: loaded, episode, resumeSec } = await api.getPlayerCourse(courseId, initialEpRef.current, controller.signal);
+        if (controller.signal.aborted) return;
+        if (!silent && !pendingSeekRef.current && resumeSec > 0) {
+          pendingSeekRef.current = resumeSec;
+          setCurrentTime(resumeSec);
+          setHandoutIntroVisible(false);
         }
+        initialEpRef.current = episode?.id ?? null;
+        setCourse(loaded);
+        setActiveEpisode(previous => {
+          if (silent && previous && episode && previous.id === episode.id && episode.questionBankRef &&
+              previous.questionBankRef?.updatedAt === episode.questionBankRef.updatedAt && !episode.questions.length) {
+            return { ...episode, questions: previous.questions, materials: previous.materials };
+          }
+          return episode;
+        });
+        setLoadError(null);
       } catch (e) {
+        if (controller.signal.aborted) return;
         const msg = (e as Error).message;
         if (!silent) setLoadError(msg);
         showToast(msg);
       } finally {
-        if (!silent) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     },
     [courseId, showToast]
@@ -222,6 +248,7 @@ export const PlayerPage: React.FC = () => {
 
   useEffect(() => {
     void loadCourse();
+    return () => loadRequest.current?.abort();
   }, [loadCourse]);
 
   // C1 + H5 + M3: 通过 pub-sub 监听网盘分享链接变化与 SSE 重连，不再依赖 course 对象触发循环
@@ -240,11 +267,6 @@ export const PlayerPage: React.FC = () => {
       offReconnect();
     };
   }, [courseId, loadCourse, subscribeShareUpdates, subscribeSseReconnect]);
-
-  const activeEpisode: Episode | undefined = useMemo(
-    () => course?.episodes.find((ep) => ep.id === activeEpId) || course?.episodes[0],
-    [course, activeEpId]
-  );
 
   // 仅显示已配置好的网盘（或当前课程真实归属的分享源网盘），讲义仅支持网盘转存，不提供本地 PDF 下载
   const availableHandoutDrives = useMemo<CloudProvider[]>(() => {
@@ -280,12 +302,17 @@ export const PlayerPage: React.FC = () => {
   }, [availableHandoutDrives, selectedHandoutDrive]);
 
   // 解析当前选集的网盘直链/透传流（不落盘）
+  const streamRequest = useRef<AbortController | null>(null);
   const fetchStreamInfo = useCallback(async (cid: string, eid: string) => {
+    streamRequest.current?.abort();
+    const controller = new AbortController();
+    streamRequest.current = controller;
     setStreamError(null);
     try {
-      const info = await api.getEpisodeStreamInfo(cid, eid);
-      setStreamInfo(info);
+      const info = await api.getEpisodeStreamInfo(cid, eid, requestedQuality.current, controller.signal);
+      if (!controller.signal.aborted) setStreamInfo(info);
     } catch (e) {
+      if (controller.signal.aborted) return;
       setStreamInfo(null);
       setStreamError((e as Error).message || '视频流解析失败');
     }
@@ -295,24 +322,9 @@ export const PlayerPage: React.FC = () => {
     if (!course || !activeEpisode) return;
     streamRetryRef.current = 0;
     setMediaDuration(0);
-    let cancelled = false;
-    setStreamError(null);
-    api
-      .getEpisodeStreamInfo(course.id, activeEpisode.id)
-      .then((info) => {
-        if (!cancelled) setStreamInfo(info);
-      })
-      .catch((e) => {
-        if (!cancelled) {
-          setStreamInfo(null);
-          setStreamError((e as Error).message || '视频流解析失败');
-        }
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [course?.id, activeEpisode?.id, course?.shareSource?.fingerprint]);
+    void fetchStreamInfo(course.id, activeEpisode.id);
+    return () => streamRequest.current?.abort();
+  }, [course?.id, activeEpisode?.id, course?.shareSource?.fingerprint, fetchStreamInfo]);
 
   // 选集或登录态变化时加载笔记（H6）
   useEffect(() => {
@@ -356,22 +368,11 @@ export const PlayerPage: React.FC = () => {
         try {
           const cloud = await api.getEpisodeQuestions(course.id, activeEpisode.id);
           if (cloud.questions.length > 0) {
-            setCourse((prev) => {
-              if (!prev || prev.id !== course.id) return prev;
-              return {
-                ...prev,
-                episodes: prev.episodes.map((ep) =>
-                  ep.id === activeEpisode.id
-                    ? {
-                        ...ep,
-                        questions: cloud.questions,
-                        materials: cloud.materials.length ? cloud.materials : ep.materials,
-                        questionBankRef: cloud.questionBankRef || ep.questionBankRef,
-                      }
-                    : ep
-                ),
-              };
-            });
+            setActiveEpisode(ep => ep?.id === activeEpisode.id ? {
+              ...ep, questions: cloud.questions,
+              materials: cloud.materials.length ? cloud.materials : ep.materials,
+              questionBankRef: cloud.questionBankRef || ep.questionBankRef,
+            } : ep);
             setAutoCalibrateMsg(null);
             setAutoCalibrating(false);
             return;
@@ -400,9 +401,11 @@ export const PlayerPage: React.FC = () => {
           force,
           durationSec: mediaDuration > 30 ? mediaDuration : undefined,
         });
+        setActiveEpisode(ep => ep?.id === res.episode.id ? res.episode : ep);
         setCourse((prev) => {
           if (!prev || prev.id !== course.id) return prev;
-          const nextEps = prev.episodes.map((ep) => (ep.id === res.episode.id ? res.episode : ep));
+          const nextEps = prev.episodes.map(ep => ep.id === res.episode.id
+            ? { ...ep, durationSec: res.episode.durationSec, questionCount: res.parsedCount } : ep);
           return {
             ...prev,
             episodes: nextEps,
@@ -460,7 +463,8 @@ export const PlayerPage: React.FC = () => {
       (streamInfo.mode === 'hls_m3u8' || streamInfo.mode === 'proxy_stream' || streamInfo.mode === 'direct_url') &&
       streamInfo.streamUrl
   );
-  const hlsRef = useRef<Hls | null>(null);
+  const hlsRef = useRef<HlsPlayer | null>(null);
+  const [Hls, setHls] = useState<typeof HlsPlayer | null>(null);
   const wantPlayRef = useRef(false);
   const [effectiveVideoSrc, setEffectiveVideoSrc] = useState<string>('');
   const [isBuffering, setIsBuffering] = useState(false);
@@ -474,7 +478,6 @@ export const PlayerPage: React.FC = () => {
     hdMp4RetryRef.current = 0;
   }, [streamInfo?.streamUrl]);
 
-  const activeQuality: ConcreteQuality = qualityMode === 'auto' ? autoQuality : qualityMode;
   const qualityModeRef = useRef<QualityMode>(qualityMode);
   qualityModeRef.current = qualityMode;
   // 夸克网盘 M3U8 仅提供 480×270 低码率流，而原生 MP4 提供 720P/1080P 高清原画（清晰板书）
@@ -484,6 +487,17 @@ export const PlayerPage: React.FC = () => {
       (activeQuality === 'M3U8_AUTO_720' || activeQuality === 'M3U8_AUTO_1080')
   );
   const activeHlsPlayback = isHlsMode && !useQuarkHdMp4;
+
+  useEffect(() => {
+    if (!activeHlsPlayback || Hls) return;
+    let cancelled = false;
+    void import('hls.js').then(module => {
+      if (!cancelled) setHls(() => module.default);
+    }).catch(() => {
+      if (!cancelled) setStreamError('播放组件加载失败，请检查网络后重试。');
+    });
+    return () => { cancelled = true; };
+  }, [activeHlsPlayback, Hls, streamInfo]);
 
   const handleSelectQuality = useCallback(
     (nextMode: QualityMode) => {
@@ -540,7 +554,7 @@ export const PlayerPage: React.FC = () => {
   // 挂载 hls.js 播放百度 M3U8 / 夸克低码率 M3U8 流（默认低码率流畅档，弱网卡顿自动降画质并无感续播）
   useEffect(() => {
     const video = videoRef.current;
-    if (!activeHlsPlayback || !streamInfo?.streamUrl || !video) {
+    if (!Hls || !activeHlsPlayback || !streamInfo?.streamUrl || !video) {
       if (hlsRef.current) {
         hlsRef.current.destroy();
         hlsRef.current = null;
@@ -606,12 +620,14 @@ export const PlayerPage: React.FC = () => {
       let stalledTicks = 0;
       let currentSourceUrl = initialSrc;
 
+      const lowMemory = reduceVideoMemory();
       const hls = new Hls({
         enableWorker: true,
         lowLatencyMode: false,
-        maxBufferLength: 60,
-        maxMaxBufferLength: 120,
-        backBufferLength: 60,
+        maxBufferLength: lowMemory ? 10 : 25,
+        maxMaxBufferLength: lowMemory ? 18 : 50,
+        maxBufferSize: (lowMemory ? 6 : 24) * 1024 * 1024,
+        backBufferLength: lowMemory ? 0 : 15,
         maxBufferHole: 0.5,
         manifestLoadingTimeOut: 25000,
         manifestLoadingMaxRetry: 4,
@@ -774,7 +790,7 @@ export const PlayerPage: React.FC = () => {
     } else {
       setStreamError('当前浏览器不支持 HLS M3U8 播放，请更换 Chrome / Edge / Safari 或点击跳转原网盘播放。');
     }
-  }, [activeHlsPlayback, streamInfo?.provider, streamInfo?.streamUrl, streamInfo?.fallbackProxyStreamUrl, activeQuality, showToast]);
+  }, [Hls, activeHlsPlayback, streamInfo, activeQuality, showToast]);
 
   // 夸克高清 720P/1080P 原画 MP4 模式：在 hls.destroy() 之后挂载原生 MP4 流（严格尊重用户手动清晰度选择，绝不因首次加载索引头而误降画质）
   useEffect(() => {
@@ -838,7 +854,7 @@ export const PlayerPage: React.FC = () => {
   // 自动保存观看记录（M4: 仅显式确认已转存时才传 handoutSaved: true，避免覆盖服务端已保存状态）
   const persistHistory = useCallback(
     (sec: number, handoutSavedFlag?: boolean) => {
-      if (!course || !activeEpisode) return;
+      if (!user || !course || !activeEpisode) return;
       const q = questions.find((item) => sec >= item.startSec && sec < item.endSec) || questions[0];
       const epSaved = handoutSavedFlag === true || (savedDrivesByEp[activeEpisode.id]?.length || 0) > 0;
       const dur = mediaDuration > 0 ? Math.floor(mediaDuration) : activeEpisode.durationSec;
@@ -853,19 +869,34 @@ export const PlayerPage: React.FC = () => {
         })
         .catch(() => {});
     },
-    [course, activeEpisode, questions, savedDrivesByEp, mediaDuration]
+    [course, activeEpisode, questions, savedDrivesByEp, mediaDuration, user]
   );
 
   const persistHistoryRef = useRef(persistHistory);
   persistHistoryRef.current = persistHistory;
 
   const handleSelectEpisode = useCallback(
-    (ep: Episode, autoPlayNext = false) => {
+    async (preview: PlaylistEpisode, autoPlayNext = false) => {
+      if (initialEpRef.current === preview.id) return;
+      loadRequest.current?.abort();
+      const controller = new AbortController();
+      loadRequest.current = controller;
+      let ep: Episode;
+      try {
+        ({ episode: ep } = await api.getEpisode(courseId, preview.id, controller.signal));
+      } catch (e) {
+        if (!controller.signal.aborted) showToast((e as Error).message);
+        return;
+      }
+      if (controller.signal.aborted) return;
       // 切集前先保存上一集进度（H3）
       if (latestTimeRef.current > 0) {
         persistHistoryRef.current(latestTimeRef.current);
       }
-      setActiveEpId(ep.id);
+      initialEpRef.current = ep.id;
+      setStreamInfo(null);
+      setActiveEpisode(ep);
+      autoCalibrateTriedRef.current.delete(courseId + ':' + ep.id);
       setSearchParams({ ep: ep.id }, { replace: true });
       pendingSeekRef.current = 0;
       autoPlayPendingRef.current = autoPlayNext;
@@ -879,7 +910,7 @@ export const PlayerPage: React.FC = () => {
       lastQIdRef.current = ep.questions[0]?.id ?? null;
       showToast(autoPlayNext ? `自动连播下一集：${ep.code}《${ep.title}》` : `已切换选集 ${ep.code}《${ep.title}》`);
     },
-    [savedDrivesByEp, setSearchParams, showToast, useRealVideo]
+    [courseId, savedDrivesByEp, setSearchParams, showToast, useRealVideo]
   );
 
   // M2 + M7: 演示画布播放定时器与副作用解耦，不在 setState updater 中调用 handleSelectEpisode
@@ -1122,37 +1153,78 @@ export const PlayerPage: React.FC = () => {
     }
   };
 
-  const handleSelectOption = async (q: CourseQuestion, optKey: string) => {
-    if (!course || !activeEpisode) return;
-    const key = `${activeEpisode.id}:${q.id}`;
-    setUserAnswers((prev) => ({ ...prev, [key]: optKey }));
-    if (optKey === q.correct) {
-      showToast(`第 ${q.id} 题回答正确！已同步展开解析`);
-    } else {
-      try {
-        await api.addWrongbook({
-          courseId: course.id,
-          episodeId: activeEpisode.id,
-          courseTitle: course.title,
-          episodeCode: activeEpisode.code,
-          subject: q.type,
-          subjectLabel: activeEpisode.subjectLabel,
-          module: q.module,
-          source: q.source,
-          videoTimeSec: q.startSec,
-          stem: q.stem,
-          options: q.options,
-          wrongPick: optKey,
-          correct: q.correct || '',
-          analysis: q.analysis || '',
-          mastered: false,
+  useEffect(() => {
+    setUserAnswers({});
+    setDrafts({});
+    setShenlunRevealed({});
+    answerWrites.current.clear();
+  }, [user?.id, courseId]);
+
+  useEffect(() => {
+    if (!user || !activeEpisode || !course || course.id !== courseId) return;
+    const episodeId = activeEpisode.id;
+    const refresh = () => {
+      if (document.hidden) return;
+      answerRequest.current?.abort();
+      const controller = new AbortController();
+      answerRequest.current = controller;
+      void api.listAnswers(courseId, episodeId, controller.signal).then(({ items }) => {
+        if (controller.signal.aborted) return;
+        setUserAnswers(previous => {
+          const next = { ...previous };
+          for (const key of Object.keys(next)) {
+            if (key.startsWith(episodeId + ':') && !answerWrites.current.has(key)) delete next[key];
+          }
+          for (const item of items) {
+            const key = episodeId + ':' + item.questionId;
+            if (!answerWrites.current.has(key)) next[key] = item.answer;
+          }
+          return next;
         });
-        await refreshWrongCount();
-        showToast(`选错了（正确答案 ${q.correct}），已自动加入错题本`);
-      } catch (e) {
-        showToast(`选错了（正确答案 ${q.correct}），加入错题本失败：${(e as Error).message}`);
-      }
+      }).catch(() => {});
+    };
+    refresh();
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      answerRequest.current?.abort();
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [courseId, course?.id, course?.updatedAt, activeEpisode?.id, user?.id]);
+
+  const saveAnswer = (q: CourseQuestion, answer: string) => {
+    if (!course || !activeEpisode || !answer.trim()) return;
+    const episodeId = activeEpisode.id;
+    const key = episodeId + ':' + q.id;
+    const value = answer.trim();
+    setUserAnswers(prev => ({ ...prev, [key]: value }));
+    if (!user) {
+      showToast('本次作答已记录在当前页面，登录后可同步到其他设备');
+      return;
     }
+    answerRequest.current?.abort();
+    const previous = answerWrites.current.get(key) ?? Promise.resolve();
+    const pending = previous.then(async () => {
+      if (!answerWrites.current.has(key)) return;
+      const { incorrect } = await api.saveAnswer({ courseId: course.id, episodeId, questionId: q.id, answer: value, stem: q.stem });
+      if (incorrect) void refreshWrongCount();
+      if (answerWrites.current.get(key) !== pending) return;
+      if (q.type === 'shenlun') {
+        setDrafts(prev => {
+          if (prev[key]?.trim() !== value) return prev;
+          const next = { ...prev };
+          delete next[key];
+          return next;
+        });
+        showToast('申论作答已同步');
+      } else {
+        showToast(incorrect ? '已同步作答并加入错题本' : '回答正确，已同步作答');
+      }
+    }).catch(error => {
+      if (answerWrites.current.get(key) === pending) showToast('作答同步失败，请重新提交：' + error.message);
+    }).finally(() => {
+      if (answerWrites.current.get(key) === pending) answerWrites.current.delete(key);
+    });
+    answerWrites.current.set(key, pending);
   };
 
   const handleAddWrongbookManual = async () => {
@@ -1418,7 +1490,7 @@ export const PlayerPage: React.FC = () => {
                 <video
                   ref={videoRef}
                   src={activeHlsPlayback ? undefined : useQuarkHdMp4 ? streamInfo!.hdMp4StreamUrl : effectiveVideoSrc || streamInfo!.streamUrl}
-                  poster={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover`}
+                  poster={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover?size=poster&v=${encodeURIComponent(course.updatedAt)}`}
                   playsInline
                   onClick={togglePlay}
                   className="w-full h-full object-contain bg-black cursor-pointer rounded-t-xl"
@@ -1463,7 +1535,7 @@ export const PlayerPage: React.FC = () => {
                 /* 网页转链直达模式：零服务器视频带宽负载，直接跳转网盘原视频，服务器仅分发题目与选项 */
                 <div className="absolute inset-0 rounded-t-xl overflow-hidden p-5 sm:p-7 flex flex-col justify-between bg-gradient-to-br from-[#141A29] via-[#101521] to-[#0B0F18]">
                   <img
-                    src={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover`}
+                    src={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover?size=poster&v=${encodeURIComponent(course.updatedAt)}`}
                     alt=""
                     className="absolute inset-0 w-full h-full object-cover opacity-20 pointer-events-none"
                   />
@@ -2089,7 +2161,7 @@ export const PlayerPage: React.FC = () => {
                       <>
                         {shown.map((ep) => {
                           const active = ep.id === activeEpisode.id;
-                          const epQCount = ep.questionBankRef?.questionCount || ep.questions.length;
+                          const epQCount = ep.questionCount;
                           return (
                             <button
                               key={ep.id}
@@ -2102,7 +2174,10 @@ export const PlayerPage: React.FC = () => {
                             >
                               <div className="relative aspect-video w-full bg-[#141822] overflow-hidden">
                                 <img
-                                  src={`/api/courses/${course.id}/episodes/${ep.id}/cover`}
+                                  src={`/api/courses/${course.id}/episodes/${ep.id}/cover?size=thumb&v=${encodeURIComponent(course.updatedAt)}`}
+                                  width={320}
+                                  height={180}
+                                  fetchPriority="low"
                                   alt={ep.title}
                                   loading="lazy"
                                   decoding="async"
@@ -2692,7 +2767,7 @@ export const PlayerPage: React.FC = () => {
                         return (
                           <button
                             key={opt.key}
-                            onClick={() => handleSelectOption(currentQuestion, opt.key)}
+                            onClick={() => saveAnswer(currentQuestion, opt.key)}
                             className={`w-full text-left p-2.5 rounded-lg border transition-all flex items-start gap-2.5 text-xs sm:text-sm ${cardCls}`}
                           >
                             <span className={`w-6 h-6 rounded-full flex items-center justify-center font-bold text-xs shrink-0 mt-0.5 ${badgeCls}`}>
@@ -2739,6 +2814,27 @@ export const PlayerPage: React.FC = () => {
                         </button>
                       )}
 
+                      <label className="block space-y-1.5 text-xs font-medium text-[#61666D]">
+                        我的作答
+                        <textarea
+                          className="mt-2 block w-full resize-y rounded-lg border border-[#E3E5E7] bg-white p-3 text-sm leading-6 text-[#18191C] focus:border-[#00AEEC] focus:outline-none"
+                          rows={5}
+                          maxLength={20000}
+                          placeholder="在这里写下你的答案"
+                          value={drafts[qKey] ?? chosenOption ?? ''}
+                          onChange={e => {
+                            const value = e.target.value;
+                            setDrafts(prev => ({ ...prev, [qKey]: value }));
+                          }}
+                        />
+                      </label>
+                      <button
+                        className="rounded-lg bg-[#00AEEC] px-4 py-2 text-xs font-semibold text-white disabled:opacity-50"
+                        disabled={!(drafts[qKey] ?? chosenOption)?.trim()}
+                        onClick={() => saveAnswer(currentQuestion, drafts[qKey] ?? chosenOption ?? '')}
+                      >
+                        {user ? '保存并同步作答' : '提交作答'}
+                      </button>
                       {!revealAnswer && (
                         <button
                           onClick={() => setShenlunRevealed((prev) => ({ ...prev, [qKey]: true }))}
@@ -2818,6 +2914,7 @@ export const PlayerPage: React.FC = () => {
                       const ans = userAnswers[`${activeEpisode.id}:${item.id}`];
                       let cls = 'bg-white border-[#E3E5E7] text-[#61666D] hover:border-[#00AEEC]';
                       if (active) cls = 'bg-[#FB7299] border-[#FB7299] text-white font-bold';
+                      else if (ans && isShenlun) cls = 'bg-sky-50 border-sky-400 text-sky-600 font-semibold';
                       else if (ans && ans === item.correct) cls = 'bg-emerald-50 border-emerald-400 text-emerald-600 font-semibold';
                       else if (ans && ans !== item.correct) cls = 'bg-rose-50 border-rose-400 text-rose-600 font-semibold';
                       return (

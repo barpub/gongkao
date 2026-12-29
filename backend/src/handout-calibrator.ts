@@ -4,8 +4,6 @@ import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
-import JSZip from 'jszip';
-import { extractText } from 'unpdf';
 import type { Adapters } from './adapters/index.js';
 import { browserAgent } from './adapters/metadata.js';
 import { exchangeNetdiskCookie, parseCookieString } from './baidu-qr.js';
@@ -318,6 +316,7 @@ async function fetchHandoutBytes(
 async function extractHandoutText(fileName: string, buffer: Buffer): Promise<{ pages: string[]; fullText: string }> {
   const lower = fileName.toLowerCase();
   if (lower.endsWith('.docx')) {
+    const { default: JSZip } = await import('jszip');
     const zip = await JSZip.loadAsync(buffer);
     const docXml = await zip.file('word/document.xml')?.async('string');
     if (!docXml) throw new ApiError(422, 'DOCX 讲义缺少正文内容');
@@ -337,6 +336,7 @@ async function extractHandoutText(fileName: string, buffer: Buffer): Promise<{ p
   }
 
   if (lower.endsWith('.pptx')) {
+    const { default: JSZip } = await import('jszip');
     const zip = await JSZip.loadAsync(buffer);
     const slideFiles = Object.keys(zip.files)
       .filter(k => /^ppt\/slides\/slide\d+\.xml$/i.test(k))
@@ -369,6 +369,7 @@ async function extractHandoutText(fileName: string, buffer: Buffer): Promise<{ p
   if (!head.includes('%PDF-')) {
     throw new ApiError(422, '网盘返回的不是有效 PDF 文件（可能已失效或需更新凭证）');
   }
+  const { extractText } = await import('unpdf');
   const result = await extractText(new Uint8Array(buffer), { mergePages: false });
   const pages = (Array.isArray(result.text) ? result.text : [String(result.text || '')])
     .map(p => p.replace(/\r/g, '').trim())
@@ -960,6 +961,7 @@ export class WholeSiteCalibrator {
         return aAns - bAns;
       });
       const fallbackPdf = orderedFallbacks[0];
+      const byFileId = new Map(catalog.map(file => [file.id, file]));
 
       for (const ep of course.episodes) {
         if (!force && ((ep.questionBankRef && ep.questionBankRef.storage !== 'local') || ep.questions.length > 0)) {
@@ -968,20 +970,20 @@ export class WholeSiteCalibrator {
         let matched: RemoteFile[] = [];
         if (ep.handoutFiles?.length) {
           matched = ep.handoutFiles
-            .map(h => catalog.find(f => f.id === h.id))
+            .map(h => byFileId.get(h.id))
             .filter((f): f is RemoteFile => Boolean(f && isSupportedHandoutName(f.name) && (!f.size || f.size <= MAX_HANDOUT_BYTES)));
         }
         const chosen = matched.find(f => !/答案|简版解析/.test(f.name)) ?? matched[0] ?? fallbackPdf;
         if (!chosen) continue;
 
-        const alternates = [
-          ...matched.filter(f => f.id !== chosen.id),
-          ...orderedFallbacks.filter(f => f.id !== chosen.id && !matched.some(m => m.id === f.id)),
-        ].slice(0, 2);
-
         const groupKey = `${course.id}:${chosen.id}`;
         let task = byKey.get(groupKey);
         if (!task) {
+          const alternates = matched.filter(file => file.id !== chosen.id).slice(0, 2);
+          for (const file of orderedFallbacks) {
+            if (alternates.length === 2) break;
+            if (file.id !== chosen.id && !matched.some(item => item.id === file.id)) alternates.push(file);
+          }
           task = {
             groupKey,
             courseId: course.id,

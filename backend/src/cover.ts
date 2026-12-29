@@ -1,25 +1,34 @@
 import type { Request, Response } from 'express';
+import { LRUCache } from 'lru-cache';
+import { browserAgent, readMetadata } from './adapters/metadata.js';
+import { providerHost } from './adapters/share.js';
 import { exchangeNetdiskCookie, parseCookieString } from './baidu-qr.js';
 import type { RuntimeCloudConfig } from './cloud-config.js';
-import { byCourse, byId, findEpisode, type CatalogEntry, type Database, type RemoteFile } from './model.js';
+import { imageProcessor } from './images.js';
+import { byCourse, byId, findEpisode, sha256, type CatalogEntry, type Database, type RemoteFile } from './model.js';
 
-const UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
-const DIR_TTL_MS = 4 * 3600_000;
-const IMG_TTL_MS = 3600_000;
-const IMG_CACHE_MAX_BYTES = 20 * 1024 * 1024; // 20 MB RAM LRU (zero local disk storage)
+const MAX_INPUT_BYTES = 2 * 1024 * 1024;
+const widths = { thumb: 320, card: 480, poster: 768 };
+type Size = keyof typeof widths;
+type Thumbs = { url1?: string; url2?: string; url3?: string };
 
 interface CachedImg {
   buf: Buffer;
   ct: string;
-  expiresAt: number;
 }
 
-const dirThumbCache = new Map<string, { expiresAt: number; byId: Map<string, string>; byName: Map<string, string> }>();
-const dirInFlight = new Map<string, Promise<{ byId: Map<string, string>; byName: Map<string, string> } | null>>();
-const imgCache = new Map<string, CachedImg>();
+const imgCache = new LRUCache<string, CachedImg | false>({
+  max: 768, maxSize: 6 * 1024 * 1024, ttl: 3600_000,
+  sizeCalculation: value => value ? value.buf.length : 1,
+});
 const imgInFlight = new Map<string, Promise<CachedImg | null>>();
-const netdiskCookieCache = new Map<string, { cookie: string; expiresAt: number }>();
-let imgCacheBytes = 0;
+const directories = new LRUCache<string, Map<string, Thumbs>>({ max: 40, maxSize: 4000, ttl: 3600_000,
+  sizeCalculation: entries => Math.max(1, entries.size),
+});
+const dirInFlight = new Map<string, Promise<Map<string, Thumbs>>>();
+const cookies = new LRUCache<string, Promise<string>>({ max: 4, ttl: 6 * 3600_000 });
+const queue: Array<() => void> = [];
+let active = 0;
 
 function escapeXml(str: string): string {
   return str
@@ -63,18 +72,18 @@ function renderDynamicCoverSvg(opts: {
   title: string;
   subtitle?: string;
   badge?: string;
-}): Buffer {
+}, width: number): Buffer {
   const [c1, c2, accent] = pickPalette(opts.examCategory, opts.title);
   const titleLines = wrapLines(opts.title, 15, 2);
   const sub = opts.subtitle ? wrapLines(opts.subtitle, 24, 1)[0] : '';
   const lineSvgs = titleLines
     .map(
       (line, idx) =>
-        `<text x="48" y="${178 + idx * 54}" fill="#FFFFFF" font-family="'PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif" font-size="38" font-weight="700">${escapeXml(line)}</text>`,
+        `<text x="48" y="${178 + idx * 54}" fill="#FFFFFF" font-size="38" font-weight="700">${escapeXml(line)}</text>`,
     )
     .join('');
 
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="800" height="450" viewBox="0 0 800 450">
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${width * 9 / 16}" viewBox="0 0 800 450" font-family="'PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif">
   <defs>
     <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
       <stop offset="0%" stop-color="${c1}"/>
@@ -90,166 +99,180 @@ function renderDynamicCoverSvg(opts: {
   <circle cx="715" cy="95" r="130" fill="${accent}" fill-opacity="0.12"/>
   <circle cx="670" cy="370" r="90" fill="#FFFFFF" fill-opacity="0.06"/>
   <rect x="48" y="42" width="116" height="36" rx="8" fill="${accent}"/>
-  <text x="106" y="66" text-anchor="middle" fill="#FFFFFF" font-family="'PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif" font-size="18" font-weight="700">${escapeXml(opts.examCategory)}</text>
+  <text x="106" y="66" text-anchor="middle" fill="#FFFFFF" font-size="18" font-weight="700">${escapeXml(opts.examCategory)}</text>
   <rect x="176" y="42" width="160" height="36" rx="8" fill="#FFFFFF" fill-opacity="0.14"/>
-  <text x="256" y="66" text-anchor="middle" fill="#F1F5F9" font-family="'PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif" font-size="17" font-weight="600">${escapeXml(opts.subjectLabel.slice(0, 8))}</text>
+  <text x="256" y="66" text-anchor="middle" fill="#F1F5F9" font-size="17" font-weight="600">${escapeXml(opts.subjectLabel.slice(0, 8))}</text>
   ${lineSvgs}
-  ${sub ? `<text x="48" y="${182 + titleLines.length * 54 + 14}" fill="#CBD5E1" font-family="'PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif" font-size="22">${escapeXml(sub)}</text>` : ''}
+  ${sub ? `<text x="48" y="${182 + titleLines.length * 54 + 14}" fill="#CBD5E1" font-size="22">${escapeXml(sub)}</text>` : ''}
   <rect x="48" y="362" width="704" height="1" fill="#FFFFFF" fill-opacity="0.14"/>
-  <text x="48" y="405" fill="#E2E8F0" font-family="'PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif" font-size="20" font-weight="600">主讲：${escapeXml(opts.teacher.slice(0, 14))}</text>
-  ${opts.badge ? `<text x="752" y="405" text-anchor="end" fill="${accent}" font-family="'PingFang SC','Microsoft YaHei','WenQuanYi Zen Hei',sans-serif" font-size="20" font-weight="700">${escapeXml(opts.badge)}</text>` : ''}
+  <text x="48" y="405" fill="#E2E8F0" font-size="20" font-weight="600">主讲：${escapeXml(opts.teacher.slice(0, 14))}</text>
+  ${opts.badge ? `<text x="752" y="405" text-anchor="end" fill="${accent}" font-size="20" font-weight="700">${escapeXml(opts.badge)}</text>` : ''}
 </svg>`;
-  return Buffer.from(svg, 'utf8');
+  return Buffer.from(svg.replace(/>\s+</g, '><'), 'utf8');
 }
 
-async function getNetdiskCookie(rawCookie: string): Promise<string> {
-  if (!rawCookie) return '';
-  const jar = parseCookieString(rawCookie);
+function getNetdiskCookie(raw: string, scope: string): Promise<string> {
+  const cached = cookies.get(scope);
+  if (cached) return cached;
+  const jar = parseCookieString(raw);
   const bduss = jar.get('BDUSS') || jar.get('BDUSS_BFESS') || '';
-  if (!bduss || bduss.length < 40) return rawCookie;
-  if (jar.has('PANPSC') && jar.has('STOKEN')) return rawCookie;
-  const cached = netdiskCookieCache.get(bduss);
-  if (cached && cached.expiresAt > Date.now()) return cached.cookie;
-  const exchanged = await exchangeNetdiskCookie(rawCookie);
-  if (exchanged && exchanged.includes('STOKEN=')) {
-    netdiskCookieCache.set(bduss, { cookie: exchanged, expiresAt: Date.now() + 6 * 3600_000 });
-    return exchanged;
-  }
-  return rawCookie;
+  if (bduss.length < 40 || (jar.has('PANPSC') && jar.has('STOKEN'))) return Promise.resolve(raw);
+  const pending = exchangeNetdiskCookie(raw).then(cookie => {
+    if (!cookie.includes('STOKEN=')) cookies.delete(scope);
+    return cookie || raw;
+  }, () => {
+    cookies.delete(scope);
+    return raw;
+  });
+  cookies.set(scope, pending);
+  return pending;
 }
 
-function putImgCache(key: string, entry: CachedImg) {
-  if (entry.buf.length === 0 || entry.buf.length > 2 * 1024 * 1024) return;
-  const existing = imgCache.get(key);
-  if (existing) {
-    imgCacheBytes -= existing.buf.length;
-    imgCache.delete(key);
-  }
-  while (imgCacheBytes + entry.buf.length > IMG_CACHE_MAX_BYTES && imgCache.size > 0) {
-    const oldestKey = imgCache.keys().next().value!;
-    const oldest = imgCache.get(oldestKey);
-    imgCache.delete(oldestKey);
-    if (oldest) imgCacheBytes -= oldest.buf.length;
-  }
-  imgCache.set(key, entry);
-  imgCacheBytes += entry.buf.length;
-}
-
-async function getBaiduDirThumbs(
-  dir: string,
-  cookie: string,
-): Promise<{ byId: Map<string, string>; byName: Map<string, string> } | null> {
-  const cached = dirThumbCache.get(dir);
-  if (cached && cached.expiresAt > Date.now()) {
-    return { byId: cached.byId, byName: cached.byName };
-  }
-  const existing = dirInFlight.get(dir);
-  if (existing) return existing;
-
-  const work = (async () => {
-    try {
-      const byIdMap = new Map<string, string>();
-      const byNameMap = new Map<string, string>();
-      for (let page = 1; page <= 5; page++) {
-        const url = `https://pan.baidu.com/api/list?dir=${encodeURIComponent(dir)}&num=100&page=${page}&web=1&app_id=250528&clienttype=0`;
-        const res = await fetch(url, {
-          headers: { 'user-agent': UA, Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (!res.ok) break;
-        const json = (await res.json().catch(() => ({}))) as {
-          errno?: number;
-          list?: Array<{
-            fs_id?: number | string;
-            server_filename?: string;
-            isdir?: number;
-            thumbs?: { url3?: string; url2?: string; url1?: string };
-          }>;
-        };
-        if (json.errno !== 0 || !json.list?.length) break;
-        for (const item of json.list) {
-          if (item.isdir) continue;
-          const thumb = item.thumbs?.url3 || item.thumbs?.url2 || item.thumbs?.url1;
-          if (!thumb) continue;
-          if (item.fs_id !== undefined) byIdMap.set(String(item.fs_id), thumb);
-          if (item.server_filename) byNameMap.set(item.server_filename, thumb);
-        }
-        if (json.list.length < 100) break;
+async function getDirectory(dir: string, cookie: string, scope: string) {
+  const key = scope + ':' + dir;
+  const cached = directories.get(key) ?? dirInFlight.get(key);
+  if (cached) return cached;
+  const pending = (async () => {
+    const entries = new Map<string, Thumbs>();
+    for (let page = 1; page <= 5; page++) {
+      const body = await readMetadata('https://pan.baidu.com/api/list', {
+        params: { dir, num: '100', page: String(page), web: '1', app_id: '250528', clienttype: '0' },
+        headers: { Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+      });
+      const data = JSON.parse(body) as {
+        errno?: number;
+        list?: { fs_id?: string | number; server_filename?: string; isdir?: number; thumbs?: Thumbs }[];
+      };
+      if (data.errno !== 0 || !data.list?.length) break;
+      for (const item of data.list) {
+        if (item.isdir || !item.thumbs) continue;
+        if (item.fs_id !== undefined) entries.set('id:' + item.fs_id, item.thumbs);
+        if (item.server_filename) entries.set('name:' + item.server_filename, item.thumbs);
       }
-      if (dirThumbCache.size > 300) dirThumbCache.delete(dirThumbCache.keys().next().value!);
-      dirThumbCache.set(dir, { expiresAt: Date.now() + DIR_TTL_MS, byId: byIdMap, byName: byNameMap });
-      return { byId: byIdMap, byName: byNameMap };
-    } catch {
-      return null;
-    } finally {
-      dirInFlight.delete(dir);
+      if (data.list.length < 100) break;
     }
-  })();
+    directories.set(key, entries, { ttl: entries.size ? 3600_000 : 60_000 });
+    return entries;
+  })().finally(() => dirInFlight.delete(key));
+  dirInFlight.set(key, pending);
+  return pending;
+}
 
-  dirInFlight.set(dir, work);
-  return work;
+async function fetchThumb(file: RemoteFile, cookie: string, scope: string, size: Size, webp: boolean): Promise<CachedImg | null> {
+  const dir = file.fullPath!.slice(0, file.fullPath!.lastIndexOf('/')) || '/';
+  const entries = await getDirectory(dir, cookie, scope).catch(() => null);
+  let thumbs = entries?.get('id:' + file.id) ?? entries?.get('name:' + file.name);
+  if (!thumbs && /^[0-9]+$/.test(file.id)) {
+    const body = await readMetadata('https://pan.baidu.com/api/filemetas', {
+      params: { fsids: '[' + file.id + ']', thumb: '1', web: '1', app_id: '250528', clienttype: '0' },
+      headers: { Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+    });
+    thumbs = JSON.parse(body).info?.[0]?.thumbs;
+  }
+  const address = thumbs?.url3 || thumbs?.url2 || thumbs?.url1;
+  const url = address && URL.parse(address);
+  if (!url || url.protocol !== 'https:' || !providerHost('baidu', url.hostname) || url.port || url.username || url.password) return null;
+  const res = await fetch(url, {
+    headers: { 'user-agent': browserAgent, Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
+    redirect: 'error', signal: AbortSignal.timeout(8000),
+  });
+  const ct = res.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+  if (!res.ok || !res.body || !ct || !['image/jpeg', 'image/png', 'image/webp', 'image/gif', 'image/avif'].includes(ct) ||
+      Number(res.headers.get('content-length')) > MAX_INPUT_BYTES) {
+    await res.body?.cancel();
+    return null;
+  }
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  for await (const chunk of res.body) {
+    bytes += chunk.length;
+    if (bytes > MAX_INPUT_BYTES) return null;
+    chunks.push(chunk);
+  }
+  if (!bytes) return null;
+  const original = Buffer.concat(chunks, bytes);
+  const sharp = await imageProcessor();
+  const width = widths[size];
+  const height = width * 9 / 16;
+  const input = sharp(original, { limitInputPixels: 6_000_000 });
+  const info = await input.metadata();
+  if (!['jpeg', 'png', 'webp', 'gif', 'heif'].includes(info.format)) return null;
+  const scaled = input.autoOrient().resize(width, height, { fit: 'inside', withoutEnlargement: true });
+  const buf = await (webp ? scaled.webp({ quality: 70, effort: 2 }) : scaled.jpeg({ quality: 72 })).toBuffer();
+  if (buf.length >= bytes && info.width <= width && info.height <= height &&
+      ((ct === 'image/jpeg' && info.format === 'jpeg') || (webp && ct === 'image/webp' && info.format === 'webp' && !info.pages))) {
+    return { buf: original, ct };
+  }
+  return { buf, ct: webp ? 'image/webp' : 'image/jpeg' };
 }
 
 async function fetchBaiduVideoThumb(
   entry: CatalogEntry,
   file: RemoteFile | undefined,
-  cloudConfig?: RuntimeCloudConfig,
+  cloudConfig: RuntimeCloudConfig | undefined,
+  size: Size,
+  webp: boolean,
 ): Promise<CachedImg | null> {
-  if (entry.source.provider !== 'baidu' || !file?.fullPath || !cloudConfig?.baiduCookie) {
-    return null;
-  }
-  const cacheKey = `baidu:${file.id}`;
-  const cached = imgCache.get(cacheKey);
-  if (cached && cached.expiresAt > Date.now()) return cached;
-
-  const existing = imgInFlight.get(cacheKey);
+  const raw = cloudConfig?.baiduCookie;
+  if (entry.source.provider !== 'baidu' || !file?.fullPath || !raw) return null;
+  const scope = sha256(raw);
+  const key = [scope, entry.source.id, entry.source.fingerprint, file.id, file.modifiedAt, size, webp].join(':');
+  const cached = imgCache.get(key);
+  if (cached !== undefined) return cached || null;
+  const existing = imgInFlight.get(key);
   if (existing) return existing;
-
-  const work = (async (): Promise<CachedImg | null> => {
+  if (queue.length >= 32) return null;
+  const work = (async () => {
+    // Transfer the same concurrency slot to the next waiter, including on failures.
+    if (active >= 3) await new Promise<void>(resolve => queue.push(resolve));
+    else active++;
     try {
-      const cookie = await getNetdiskCookie(cloudConfig.baiduCookie);
-      const dir = file.fullPath!.slice(0, file.fullPath!.lastIndexOf('/')) || '/';
-      const dirMap = await getBaiduDirThumbs(dir, cookie);
-      let thumbUrl = dirMap?.byId.get(String(file.id)) || dirMap?.byName.get(file.name);
-      // Fallback: query by fs_id directly so moved/reorganized Baidu videos still get real HD thumbnails
-      if (!thumbUrl && /^\d+$/.test(String(file.id || ''))) {
-        const fsidUrl = `https://pan.baidu.com/api/filemetas?fsids=${encodeURIComponent(`[${file.id}]`)}&thumb=1&web=1&app_id=250528&clienttype=0`;
-        const metaRes = await fetch(fsidUrl, {
-          headers: { 'user-agent': UA, Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
-          signal: AbortSignal.timeout(10_000),
-        });
-        if (metaRes.ok) {
-          const metaJson = (await metaRes.json().catch(() => ({}))) as {
-            info?: Array<{ thumbs?: { url3?: string; url2?: string; url1?: string } }>;
-          };
-          const t = metaJson.info?.[0]?.thumbs;
-          thumbUrl = t?.url3 || t?.url2 || t?.url1;
-        }
-      }
-      if (!thumbUrl) return null;
-
-      const res = await fetch(thumbUrl, {
-        headers: { 'user-agent': UA, Cookie: cookie, Referer: 'https://pan.baidu.com/disk/main' },
-        signal: AbortSignal.timeout(10_000),
-      });
-      if (!res.ok) return null;
-      const ct = (res.headers.get('content-type') || '').split(';')[0].trim();
-      if (!ct.startsWith('image/')) return null;
-      const buf = Buffer.from(await res.arrayBuffer());
-      if (buf.length < 512) return null;
-
-      const result: CachedImg = { buf, ct, expiresAt: Date.now() + IMG_TTL_MS };
-      putImgCache(cacheKey, result);
-      return result;
+      const cookie = await getNetdiskCookie(raw, scope);
+      const image = await fetchThumb(file, cookie, scope, size, webp);
+      if (image) imgCache.set(key, image);
+      else imgCache.set(key, false, { ttl: 120_000 });
+      return image;
     } catch {
+      imgCache.set(key, false, { ttl: 30_000 });
       return null;
     } finally {
-      imgInFlight.delete(cacheKey);
+      imgInFlight.delete(key);
+      const next = queue.shift();
+      if (next) next();
+      else active--;
     }
   })();
-
-  imgInFlight.set(cacheKey, work);
+  imgInFlight.set(key, work);
   return work;
+}
+
+function coverSize(req: Request): Size {
+  return req.query.size === 'thumb' ? 'thumb' : req.query.size === 'card' ? 'card' : 'poster';
+}
+
+async function sendCover(
+  entry: CatalogEntry,
+  file: RemoteFile | undefined,
+  cloudConfig: RuntimeCloudConfig | undefined,
+  req: Request,
+  res: Response,
+  fallback: Parameters<typeof renderDynamicCoverSvg>[0],
+) {
+  const size = coverSize(req);
+  const image = await fetchBaiduVideoThumb(entry, file, cloudConfig, size, Boolean(req.accepts('image/webp')));
+  if (res.destroyed) return;
+  if (!image && req.query.raster === '1') {
+    // Native clients draw their own course title and icon if no thumbnail is available.
+    res.status(204).set('Cache-Control', 'public, max-age=120').end();
+    return;
+  }
+  const body = image?.buf ?? renderDynamicCoverSvg(fallback, widths[size]);
+  const retry = !image && entry.source.provider === 'baidu' && file?.fullPath && cloudConfig?.baiduCookie;
+  res.vary('Accept').set({
+    'Content-Type': image?.ct ?? 'image/svg+xml; charset=utf-8',
+    'Cache-Control': retry ? 'public, max-age=120' : 'public, max-age=86400',
+    ETag: 'W/"' + sha256(body).slice(0, 24) + '"',
+  }).send(body);
 }
 
 export async function serveCourseCover(
@@ -262,20 +285,7 @@ export async function serveCourseCover(
   const firstEp = entry.course.episodes[0];
   const file = firstEp ? entry.files.find(f => f.id === firstEp.remoteFileId) ?? entry.files[0] : entry.files[0];
 
-  const realImg = await fetchBaiduVideoThumb(entry, file, cloudConfig);
-  if (realImg) {
-    res
-      .status(200)
-      .set({
-        'Content-Type': realImg.ct,
-        'Content-Length': String(realImg.buf.length),
-        'Cache-Control': 'public, max-age=86400',
-      })
-      .send(realImg.buf);
-    return;
-  }
-
-  const svg = renderDynamicCoverSvg({
+  await sendCover(entry, file, cloudConfig, req, res, {
     examCategory: entry.course.examCategory,
     subjectLabel: `${entry.course.subjectLabel} · ${entry.course.module}`,
     teacher: entry.course.teacher,
@@ -283,13 +293,6 @@ export async function serveCourseCover(
     subtitle: firstEp?.title,
     badge: `共 ${entry.course.episodes.length} 集`,
   });
-  res
-    .status(200)
-    .set({
-      'Content-Type': 'image/svg+xml; charset=utf-8',
-      'Cache-Control': 'public, max-age=86400',
-    })
-    .send(svg);
 }
 
 export async function serveEpisodeCover(
@@ -301,20 +304,7 @@ export async function serveEpisodeCover(
   const entry = findEpisode(db, String(req.params.courseId), String(req.params.episodeId));
   const file = byId(entry.files, entry.episode.remoteFileId, '远端文件');
 
-  const realImg = await fetchBaiduVideoThumb(entry, file, cloudConfig);
-  if (realImg) {
-    res
-      .status(200)
-      .set({
-        'Content-Type': realImg.ct,
-        'Content-Length': String(realImg.buf.length),
-        'Cache-Control': 'public, max-age=86400',
-      })
-      .send(realImg.buf);
-    return;
-  }
-
-  const svg = renderDynamicCoverSvg({
+  await sendCover(entry, file, cloudConfig, req, res, {
     examCategory: entry.course.examCategory,
     subjectLabel: `${entry.episode.code} · ${entry.episode.subjectLabel}`,
     teacher: entry.course.teacher,
@@ -326,11 +316,4 @@ export async function serveEpisodeCover(
         ? `${entry.episode.questions.length} 道题`
         : '在线精讲',
   });
-  res
-    .status(200)
-    .set({
-      'Content-Type': 'image/svg+xml; charset=utf-8',
-      'Cache-Control': 'public, max-age=86400',
-    })
-    .send(svg);
 }

@@ -198,126 +198,208 @@ function buildFolderTransferUrl(
   return base.href;
 }
 
-function countFacets(values: string[], order?: string[]): FacetCount[] {
-  const map = new Map<string, number>();
-  for (const v of values) {
-    if (!v) continue;
-    map.set(v, (map.get(v) || 0) + 1);
-  }
-  const list: FacetCount[] = [...map.entries()].map(([label, count]) => ({ label, count }));
-  if (order) {
-    const rank = new Map(order.map((label, idx) => [label, idx]));
-    list.sort((a, b) => {
-      const ra = rank.has(a.label) ? rank.get(a.label)! : 999;
-      const rb = rank.has(b.label) ? rank.get(b.label)! : 999;
-      if (ra !== rb) return ra - rb;
-      return b.count - a.count;
-    });
-  } else {
-    list.sort((a, b) => b.count - a.count);
-  }
-  return list;
+type LibrarySource = Pick<Database, 'catalog' | 'papers'>;
+type Counts = Map<string, number>;
+const collator = new Intl.Collator('zh-CN');
+
+function increment(counts: Counts, label: string) {
+  if (label) counts.set(label, (counts.get(label) ?? 0) + 1);
 }
 
-function sortYearFacets(values: string[]): FacetCount[] {
-  const map = new Map<string, number>();
-  for (const v of values) {
-    if (!v) continue;
-    map.set(v, (map.get(v) || 0) + 1);
+function facets(counts: Counts, order: string[] = []): FacetCount[] {
+  const rank = new Map(order.map((label, i) => [label, i]));
+  return Array.from(counts, ([label, count]) => ({ label, count })).sort((a, b) =>
+    (rank.get(a.label) ?? order.length) - (rank.get(b.label) ?? order.length) || b.count - a.count,
+  );
+}
+
+function yearRank(year: string) {
+  return year === '2017及更早' ? 2017 : Number(year) || 0;
+}
+
+function filterValue(value?: string) {
+  return value === 'all' ? undefined : value;
+}
+
+// Keep source order for facet ties, and sort only once for all result pages.
+function indexRows<T>(rows: T[], compare: (a: T, b: T) => number) {
+  const order = Uint32Array.from(rows.keys()).sort((a, b) => compare(rows[a], rows[b]));
+  return { rows, order };
+}
+
+function pageOf<T, Item>(
+  index: { rows: T[]; order: Uint32Array },
+  params: { page?: number; pageSize?: number },
+  matches: (row: T) => boolean,
+  present: (row: T) => Item,
+) {
+  const pageSize = Math.min(Math.max(Math.trunc(params.pageSize || 40), 10), 100);
+  const page = Math.max(Math.trunc(params.page || 1), 1);
+  const start = (page - 1) * pageSize;
+  const selected = new Uint8Array(index.rows.length);
+  let total = 0;
+  for (let i = 0; i < index.rows.length; i++) {
+    if (matches(index.rows[i])) {
+      selected[i] = 1;
+      total++;
+    }
   }
-  return [...map.entries()]
-    .map(([label, count]) => ({ label, count }))
-    .sort((a, b) => {
-      const na = /^\d{4}$/.test(a.label) ? Number(a.label) : a.label === '2017及更早' ? 2017 : 0;
-      const nb = /^\d{4}$/.test(b.label) ? Number(b.label) : b.label === '2017及更早' ? 2017 : 0;
-      return nb - na;
-    });
+  const items: Item[] = [];
+  let offset = 0;
+  for (const i of index.order) {
+    if (!selected[i] || offset++ < start) continue;
+    items.push(present(index.rows[i]));
+    if (items.length === pageSize) break;
+  }
+  return { items, total, page, pageSize };
+}
+
+interface PaperRow {
+  paper: ExamPaperCollection;
+  file: ExamPaperCollection['files'][number];
+  ext: string;
+  region: string;
+  year: string;
+  examType: string;
+  search: string;
+}
+
+const paperIndexes = new WeakMap<LibrarySource, ReturnType<typeof indexRows<PaperRow>>>();
+
+function paperIndex(db: LibrarySource) {
+  const cached = paperIndexes.get(db);
+  if (cached) return cached;
+  const rows: PaperRow[] = [];
+  for (const paper of db.papers ?? []) {
+    if (paper.published === false || !isPureExamPaperCollection(paper)) continue;
+    for (const file of paper.files) {
+      const ext = extOf(file.name, file.ext);
+      if (!PAPER_DOC_EXTS.has(ext) || /更新情况|激活链接|免责声明|目录说明/.test(file.name)) continue;
+      const region = detectRegion(file.name, paper.title, paper.folderPath);
+      const year = detectYear(file.name, paper.title, paper.folderPath);
+      const examType = detectPaperExamType(file.name, paper.title, paper.folderPath, paper.examCategory);
+      const search = [file.name, paper.title, region, year, examType].join(' ').toLowerCase();
+      rows.push({ paper, file, ext, region, year, examType, search });
+    }
+  }
+  const index = indexRows(rows, (a, b) => yearRank(b.year) - yearRank(a.year) ||
+    Number(b.ext === 'pdf') - Number(a.ext === 'pdf') || collator.compare(a.file.name, b.file.name));
+  paperIndexes.set(db, index);
+  return index;
+}
+
+function presentPaper({ paper, file, ext, examType, region, year }: PaperRow): PaperFileIndexItem {
+  return {
+    id: paper.id + ':' + file.id,
+    collectionId: paper.id, collectionTitle: paper.title,
+    name: file.name, ext, size: file.size, examType, region, year,
+    provider: paper.provider, shareUrl: paper.shareUrl, extractCode: paper.extractCode,
+    transferUrl: file.transferUrl || paper.shareUrl, folderPath: paper.folderPath,
+  };
 }
 
 export function queryPaperFiles(
-  db: Database,
+  db: LibrarySource,
   params: { examType?: string; region?: string; year?: string; q?: string; page?: number; pageSize?: number },
 ): PaperFilesResponse {
-  const allItems: PaperFileIndexItem[] = [];
-  const papers = (db.papers ?? []).filter(p => p.published !== false);
-
-  for (const paper of papers) {
-    if (!isPureExamPaperCollection(paper)) continue;
-    for (const f of paper.files) {
-      const ext = extOf(f.name, f.ext);
-      if (!PAPER_DOC_EXTS.has(ext)) continue;
-      if (/更新情况|激活链接|免责声明|目录说明/.test(f.name)) continue;
-      const region = detectRegion(f.name, paper.title, paper.folderPath);
-      const year = detectYear(f.name, paper.title, paper.folderPath);
-      const examType = detectPaperExamType(f.name, paper.title, paper.folderPath, paper.examCategory);
-      allItems.push({
-        id: `${paper.id}:${f.id}`,
-        collectionId: paper.id,
-        collectionTitle: paper.title,
-        name: f.name,
-        ext,
-        size: f.size,
-        examType,
-        region,
-        year,
-        provider: paper.provider,
-        shareUrl: paper.shareUrl,
-        extractCode: paper.extractCode,
-        transferUrl: f.transferUrl || paper.shareUrl,
-        folderPath: paper.folderPath,
-      });
-    }
-  }
-
-  const examTypeFilter = params.examType && params.examType !== 'all' ? params.examType : undefined;
-  const regionFilter = params.region && params.region !== 'all' ? params.region : undefined;
-  const yearFilter = params.year && params.year !== 'all' ? params.year : undefined;
+  const exam = filterValue(params.examType);
+  const region = filterValue(params.region);
+  const year = filterValue(params.year);
   const keyword = params.q?.trim().toLowerCase();
-
-  // Compute facets relative to keyword + other active filters so chips always show accurate counts.
-  const matchKeyword = (it: PaperFileIndexItem) =>
-    !keyword || `${it.name} ${it.collectionTitle} ${it.region} ${it.year} ${it.examType}`.toLowerCase().includes(keyword);
-
-  const kwPool = allItems.filter(matchKeyword);
-  const examTypePool = kwPool.filter(it => (!regionFilter || it.region === regionFilter) && (!yearFilter || it.year === yearFilter));
-  const regionPool = kwPool.filter(it => (!examTypeFilter || it.examType === examTypeFilter) && (!yearFilter || it.year === yearFilter));
-  const yearPool = kwPool.filter(it => (!examTypeFilter || it.examType === examTypeFilter) && (!regionFilter || it.region === regionFilter));
-
-  const filtered = kwPool.filter(it =>
-    (!examTypeFilter || it.examType === examTypeFilter) &&
-    (!regionFilter || it.region === regionFilter) &&
-    (!yearFilter || it.year === yearFilter),
-  );
-
-  // Sort: newest year first, then PDF before DOC, then alphabetical.
-  const yearRank = (y: string) => (/^\d{4}$/.test(y) ? Number(y) : y === '2017及更早' ? 2017 : 0);
-  filtered.sort((a, b) => {
-    const yd = yearRank(b.year) - yearRank(a.year);
-    if (yd !== 0) return yd;
-    if (a.ext === 'pdf' && b.ext !== 'pdf') return -1;
-    if (b.ext === 'pdf' && a.ext !== 'pdf') return 1;
-    return a.name.localeCompare(b.name, 'zh-CN');
-  });
-
-  const pageSize = Math.min(Math.max(params.pageSize || 40, 10), 100);
-  const page = Math.max(params.page || 1, 1);
-  const start = (page - 1) * pageSize;
-
+  const exams: Counts = new Map();
+  const regions: Counts = new Map();
+  const years: Counts = new Map();
+  const result = pageOf(paperIndex(db), params, row => {
+    if (keyword && !row.search.includes(keyword)) return false;
+    const matchesExam = !exam || row.examType === exam;
+    const matchesRegion = !region || row.region === region;
+    const matchesYear = !year || row.year === year;
+    if (matchesRegion && matchesYear) increment(exams, row.examType);
+    if (matchesExam && matchesYear) increment(regions, row.region);
+    if (matchesExam && matchesRegion) increment(years, row.year);
+    return matchesExam && matchesRegion && matchesYear;
+  }, presentPaper);
   return {
-    items: filtered.slice(start, start + pageSize),
-    total: filtered.length,
-    page,
-    pageSize,
+    ...result,
     facets: {
-      examTypes: countFacets(examTypePool.map(i => i.examType), ['国考', '省考', '事业编', '公安/执法', '面试', '其他']),
-      regions: countFacets(regionPool.map(i => i.region), ['全国/国考', '多省联考']),
-      years: sortYearFacets(yearPool.map(i => i.year)),
+      examTypes: facets(exams, ['国考', '省考', '事业编', '公安/执法', '面试', '其他']),
+      regions: facets(regions, ['全国/国考', '多省联考']),
+      years: facets(years).sort((a, b) => yearRank(b.label) - yearRank(a.label)),
     },
   };
 }
 
+interface HandoutRow {
+  file: RemoteFile | ExamPaperCollection['files'][number];
+  source: Database['catalog'][number]['source'] | ExamPaperCollection;
+  ext: string;
+  institution: string;
+  examCategory: string;
+  subjectLabel: string;
+  courseId?: string;
+  courseTitle: string;
+  relativeFolder: string;
+  fullPath: string;
+  search: string;
+}
+
+const handoutIndexes = new WeakMap<LibrarySource, ReturnType<typeof indexRows<HandoutRow>>>();
+
+function handoutIndex(db: LibrarySource) {
+  const cached = handoutIndexes.get(db);
+  if (cached) return cached;
+  const rows: HandoutRow[] = [];
+  function add(row: Omit<HandoutRow, 'search'>) {
+    const search = [row.file.name, row.courseTitle, row.institution, row.relativeFolder, row.examCategory, row.subjectLabel]
+      .join(' ').toLowerCase();
+    rows.push({ ...row, search });
+  }
+  for (const { course, source, handoutCatalog } of db.catalog) {
+    if (course.published === false || !handoutCatalog?.length) continue;
+    const institution = detectInstitution(course.title, source.folderPath, course.teacher);
+    const subjectLabel = course.subjectLabel || (course.subject === 'shenlun' ? '申论' : '行测');
+    for (const file of handoutCatalog) {
+      const ext = extOf(file.name);
+      if (!HANDOUT_DOC_EXTS.has(ext) || /更新情况|激活链接/.test(file.name)) continue;
+      add({
+        file, source, ext, institution, examCategory: course.examCategory, subjectLabel,
+        courseId: course.id, courseTitle: course.title,
+        relativeFolder: file.relativeFolder || '', fullPath: file.fullPath || '',
+      });
+    }
+  }
+  for (const paper of db.papers ?? []) {
+    if (paper.published === false || isPureExamPaperCollection(paper)) continue;
+    const institution = detectInstitution(paper.title, paper.folderPath, paper.institution);
+    for (const file of paper.files) {
+      const ext = extOf(file.name, file.ext);
+      if (!HANDOUT_DOC_EXTS.has(ext)) continue;
+      add({
+        file, source: paper, ext, institution, examCategory: paper.examCategory,
+        subjectLabel: paper.subjectLabel || '资料讲义', courseTitle: paper.title,
+        relativeFolder: paper.folderPath, fullPath: paper.folderPath,
+      });
+    }
+  }
+  const index = indexRows(rows, (a, b) => collator.compare(a.courseTitle, b.courseTitle) || collator.compare(a.file.name, b.file.name));
+  handoutIndexes.set(db, index);
+  return index;
+}
+
+function presentHandout(row: HandoutRow): HandoutLibraryItem {
+  const { file, source, ext, institution, examCategory, subjectLabel, courseId, courseTitle, relativeFolder, fullPath } = row;
+  const transferUrl = 'transferUrl' in file ? file.transferUrl : buildProviderDeepLink(source, file);
+  return {
+    id: (courseId || 'doc:' + source.id) + ':' + file.id,
+    name: file.name, ext, size: file.size, institution, examCategory, subjectLabel,
+    ...(courseId ? { courseId } : {}), courseTitle, relativeFolder, fullPath,
+    provider: source.provider, shareUrl: source.shareUrl, extractCode: source.extractCode,
+    transferUrl: transferUrl || source.shareUrl,
+  };
+}
+
 export function queryHandoutLibrary(
-  db: Database,
+  db: LibrarySource,
   params: {
     institution?: string;
     examCategory?: string;
@@ -328,134 +410,40 @@ export function queryHandoutLibrary(
     pageSize?: number;
   },
 ): HandoutLibraryResponse {
-  const allItems: HandoutLibraryItem[] = [];
-
-  // 1. All course handouts across published video courses (so no handout is ever orphaned or hard to find).
-  for (const entry of db.catalog) {
-    if (entry.course.published === false) continue;
-    const { course, source } = entry;
-    const catalog = entry.handoutCatalog ?? [];
-    const institution = detectInstitution(course.title, source.folderPath, course.teacher);
-    const subjectLabel = course.subjectLabel || (course.subject === 'shenlun' ? '申论' : '行测');
-
-    for (const file of catalog) {
-      const ext = extOf(file.name);
-      if (!HANDOUT_DOC_EXTS.has(ext)) continue;
-      if (/更新情况|激活链接/.test(file.name)) continue;
-      const transferUrl = buildProviderDeepLink(source, file) || source.shareUrl;
-      allItems.push({
-        id: `${course.id}:${file.id}`,
-        name: file.name,
-        ext,
-        size: file.size,
-        institution,
-        examCategory: course.examCategory,
-        subjectLabel,
-        courseId: course.id,
-        courseTitle: course.title,
-        relativeFolder: file.relativeFolder || '',
-        fullPath: file.fullPath || '',
-        provider: source.provider,
-        shareUrl: source.shareUrl,
-        extractCode: source.extractCode,
-        transferUrl,
-      });
-    }
-  }
-
-  // 2. Pure study-material collections without videos (e.g. 时政省情手册、思维导图、范文讲义) that are not exam papers.
-  for (const paper of db.papers ?? []) {
-    if (paper.published === false) continue;
-    if (isPureExamPaperCollection(paper)) continue;
-    const institution = detectInstitution(paper.title, paper.folderPath, paper.institution);
-    for (const f of paper.files) {
-      const ext = extOf(f.name, f.ext);
-      if (!HANDOUT_DOC_EXTS.has(ext)) continue;
-      allItems.push({
-        id: `doc:${paper.id}:${f.id}`,
-        name: f.name,
-        ext,
-        size: f.size,
-        institution,
-        examCategory: paper.examCategory,
-        subjectLabel: paper.subjectLabel || '资料讲义',
-        courseTitle: paper.title,
-        relativeFolder: paper.folderPath,
-        fullPath: paper.folderPath,
-        provider: paper.provider,
-        shareUrl: paper.shareUrl,
-        extractCode: paper.extractCode,
-        transferUrl: f.transferUrl || paper.shareUrl,
-      });
-    }
-  }
-
-  const instFilter = params.institution && params.institution !== 'all' ? params.institution : undefined;
-  const examFilter = params.examCategory && params.examCategory !== 'all' ? params.examCategory : undefined;
-  const subjectFilter = params.subject && params.subject !== 'all' ? params.subject : undefined;
-  const courseFilter = params.courseId && params.courseId !== 'all' ? params.courseId : undefined;
+  const institution = filterValue(params.institution);
+  const exam = filterValue(params.examCategory);
+  const subject = filterValue(params.subject);
+  const courseId = filterValue(params.courseId);
   const keyword = params.q?.trim().toLowerCase();
-
-  const matchKw = (it: HandoutLibraryItem) =>
-    !keyword ||
-    `${it.name} ${it.courseTitle} ${it.institution} ${it.relativeFolder} ${it.examCategory} ${it.subjectLabel}`
-      .toLowerCase()
-      .includes(keyword);
-
-  const kwPool = allItems.filter(matchKw);
-  const instPool = kwPool.filter(
-    it => (!examFilter || it.examCategory === examFilter) && (!subjectFilter || it.subjectLabel === subjectFilter),
-  );
-  const examPool = kwPool.filter(
-    it => (!instFilter || it.institution === instFilter) && (!subjectFilter || it.subjectLabel === subjectFilter),
-  );
-  const subjectPool = kwPool.filter(
-    it => (!instFilter || it.institution === instFilter) && (!examFilter || it.examCategory === examFilter),
-  );
-  const coursePool = kwPool.filter(
-    it =>
-      (!instFilter || it.institution === instFilter) &&
-      (!examFilter || it.examCategory === examFilter) &&
-      (!subjectFilter || it.subjectLabel === subjectFilter),
-  );
-
-  // Build video-course facets so users can pick any video course under the selected institution/category.
-  const courseFacetMap = new Map<string, HandoutLibraryCourseFacet>();
-  for (const it of coursePool) {
-    const cid = it.courseId || `doc:${it.courseTitle}`;
-    const existing = courseFacetMap.get(cid);
-    if (existing) {
-      existing.count += 1;
-    } else {
-      courseFacetMap.set(cid, {
-        id: it.courseId || cid,
-        title: it.courseTitle,
-        institution: it.institution,
-        examCategory: it.examCategory,
-        hasVideo: Boolean(it.courseId),
-        count: 1,
-      });
-    }
-  }
-  const courses = [...courseFacetMap.values()].sort((a, b) => b.count - a.count).slice(0, 60);
-
-  const filtered = coursePool.filter(it => !courseFilter || it.courseId === courseFilter || `doc:${it.courseTitle}` === courseFilter);
-  filtered.sort((a, b) => a.courseTitle.localeCompare(b.courseTitle, 'zh-CN') || a.name.localeCompare(b.name, 'zh-CN'));
-
-  const pageSize = Math.min(Math.max(params.pageSize || 40, 10), 100);
-  const page = Math.max(params.page || 1, 1);
-  const start = (page - 1) * pageSize;
-
+  const institutions: Counts = new Map();
+  const exams: Counts = new Map();
+  const subjects: Counts = new Map();
+  const courses = new Map<string, HandoutLibraryCourseFacet>();
+  const result = pageOf(handoutIndex(db), params, row => {
+    if (keyword && !row.search.includes(keyword)) return false;
+    const matchesInstitution = !institution || row.institution === institution;
+    const matchesExam = !exam || row.examCategory === exam;
+    const matchesSubject = !subject || row.subjectLabel === subject;
+    if (matchesExam && matchesSubject) increment(institutions, row.institution);
+    if (matchesInstitution && matchesSubject) increment(exams, row.examCategory);
+    if (matchesInstitution && matchesExam) increment(subjects, row.subjectLabel);
+    if (!matchesInstitution || !matchesExam || !matchesSubject) return false;
+    const id = row.courseId || 'doc:' + row.courseTitle;
+    const existing = courses.get(id);
+    if (existing) existing.count++;
+    else courses.set(id, {
+      id, title: row.courseTitle, institution: row.institution, examCategory: row.examCategory,
+      hasVideo: Boolean(row.courseId), count: 1,
+    });
+    return !courseId || row.courseId === courseId || 'doc:' + row.courseTitle === courseId;
+  }, presentHandout);
   return {
-    items: filtered.slice(start, start + pageSize),
-    total: filtered.length,
-    page,
-    pageSize,
+    ...result,
     facets: {
-      institutions: countFacets(instPool.map(i => i.institution)),
-      examCategories: countFacets(examPool.map(i => i.examCategory), ['国考', '省考', '事业编', '选调生', '三支一扶', '军队文职']),
-      subjects: countFacets(subjectPool.map(i => i.subjectLabel)),
-      courses,
+      institutions: facets(institutions),
+      examCategories: facets(exams, ['国考', '省考', '事业编', '选调生', '三支一扶', '军队文职']),
+      subjects: facets(subjects),
+      courses: [...courses.values()].sort((a, b) => b.count - a.count).slice(0, 60),
     },
   };
 }

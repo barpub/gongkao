@@ -7,6 +7,7 @@ import type {
   AnalyticsDailyPoint,
   AnalyticsRecentEvent,
   AnalyticsSummary,
+  ClientDownload,
   PublicSiteStats,
   SiteAnnouncement,
 } from './types.js';
@@ -61,7 +62,7 @@ function emptyStore(): AnalyticsStore {
 
 export class TrafficTracker {
   private pendingBytes = 0;
-  private flushing = false;
+  private flushing?: Promise<void>;
   private readonly timer: NodeJS.Timeout;
 
   constructor(private readonly store: JsonStore) {
@@ -124,24 +125,21 @@ export class TrafficTracker {
   }
 
   async flush(): Promise<void> {
-    if (this.flushing || this.pendingBytes <= 0) return;
-    this.flushing = true;
+    if (this.flushing) return this.flushing;
+    if (this.pendingBytes <= 0) return;
     const delta = this.pendingBytes;
-    this.pendingBytes = 0;
-    try {
-      await this.store.update(db => {
-        const store = (db.analytics ??= emptyStore());
-        store.totals.trafficBytes = (store.totals.trafficBytes ?? 0) + delta;
-      });
-    } catch {
-      this.pendingBytes += delta;
-    } finally {
-      this.flushing = false;
-    }
+    this.flushing = this.store.updateActivity('analytics', db => {
+      const store = (db.analytics ??= emptyStore());
+      store.totals.trafficBytes = (store.totals.trafficBytes ?? 0) + delta;
+    }).then(() => { this.pendingBytes -= delta; }, () => {
+      // Keep the delta in the next flush when the disk write fails.
+    }).finally(() => { this.flushing = undefined; });
+    return this.flushing;
   }
 
   async close(): Promise<void> {
     clearInterval(this.timer);
+    await this.flushing;
     await this.flush();
   }
 }
@@ -186,7 +184,8 @@ export function applyAnalyticsEvent(
   },
 ) {
   const store = (db.analytics ??= emptyStore());
-  const entry = db.catalog.find(item => item.course.id === input.courseId);
+  const index = db.catalog.findIndex(item => item.course.id === input.courseId);
+  const entry = db.catalog[index];
   const episode = entry && input.episodeId
     ? entry.course.episodes.find(ep => ep.id === input.episodeId)
     : undefined;
@@ -200,7 +199,10 @@ export function applyAnalyticsEvent(
     if (input.type === 'share_open') store.totals.shareRedirects += 1;
     daily.videoClicks += 1;
     courseStat.videoClicks += 1;
-    if (entry) entry.course.views = (entry.course.views || 0) + 1;
+    if (entry) {
+      const course = { ...entry.course, views: (entry.course.views || 0) + 1 };
+      db.catalog = db.catalog.with(index, { ...entry, course });
+    }
   } else if (input.type === 'handout_transfer') {
     store.totals.handoutTransfers += 1;
     daily.handoutTransfers += 1;
@@ -299,7 +301,7 @@ export function buildAnalyticsSummary(
   };
 }
 
-export function analyticsRoutes(store: JsonStore, hub?: SseHub, traffic?: TrafficTracker) {
+export function analyticsRoutes(store: JsonStore, hub?: SseHub, traffic?: TrafficTracker, downloads?: () => Promise<ClientDownload[]>) {
   const router = Router();
   const hitsByIp = new Map<string, number[]>();
 
@@ -314,10 +316,10 @@ export function analyticsRoutes(store: JsonStore, hub?: SseHub, traffic?: Traffi
   };
 
   // Public site announcement & live stats (historical visitors, live online, transfers, traffic)
-  router.get('/site/overview', (_req, res) => {
+  router.get('/site/overview', async (_req, res) => {
     const announcement = getSiteAnnouncement(store.data);
     const stats = buildPublicSiteStats(store.data, hub?.size ?? 0, traffic?.totalBytes() ?? 0);
-    res.json({ announcement, stats });
+    res.json({ announcement, stats, downloads: await downloads?.() });
   });
 
   // Public visitor beacon (deduplicated per visitorId / anonymized IP+UA)
@@ -327,9 +329,9 @@ export function analyticsRoutes(store: JsonStore, hub?: SseHub, traffic?: Traffi
     const parsed = siteVisitInput.parse(req.body ?? {});
     const ua = String(req.get('user-agent') || '').slice(0, 120);
     const visitorKey = parsed.visitorId ? `vid:${parsed.visitorId}` : `ipua:${ip}|${ua}`;
-    await store.update(db => {
-      recordSiteVisit(db, visitorKey);
-    });
+    if (!store.data.analytics?.visitorHashes?.includes(sha256(visitorKey).slice(0, 16))) {
+      await store.updateActivity('analytics', db => recordSiteVisit(db, visitorKey));
+    }
     const stats = buildPublicSiteStats(store.data, hub?.size ?? 0, traffic?.totalBytes() ?? 0);
     res.json({ ok: true, stats });
   });
@@ -339,7 +341,7 @@ export function analyticsRoutes(store: JsonStore, hub?: SseHub, traffic?: Traffi
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     checkIpRate(ip);
     const payload = analyticsEvent.parse(req.body);
-    await store.update(db => {
+    await store.updateActivity('analytics', db => {
       applyAnalyticsEvent(db, payload);
     });
     res.json({ ok: true });

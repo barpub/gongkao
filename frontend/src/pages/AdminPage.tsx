@@ -193,15 +193,35 @@ export const AdminPage: React.FC = () => {
 
   // Calibration state
   const [calCourseId, setCalCourseId] = useState('');
+  const [calEpisodes, setCalEpisodes] = useState<Awaited<ReturnType<typeof api.getCalibration>>['episodes']>([]);
   const [calEpisodeId, setCalEpisodeId] = useState('');
   const [calQuestions, setCalQuestions] = useState<CourseQuestion[]>([]);
+  const loadSequence = useRef(0);
+
+  useEffect(() => {
+    if (tab !== 'calibrate' || !calCourseId || adminLocked) return;
+    const controller = new AbortController();
+    setCalEpisodes([]);
+    setCalEpisodeId('');
+    setCalQuestions([]);
+    void api.getCalibration(calCourseId, controller.signal).then(({ episodes }) => {
+      if (controller.signal.aborted) return;
+      setCalEpisodes(episodes);
+      setCalEpisodeId(episodes[0]?.id ?? '');
+      setCalQuestions(episodes[0]?.questions ?? []);
+    }).catch(error => {
+      if (!controller.signal.aborted) showToast(error.message);
+    });
+    return () => controller.abort();
+  }, [tab, calCourseId, adminLocked, showToast]);
 
   const loadAll = useCallback(async () => {
+    const seq = ++loadSequence.current;
     setRefreshing(true);
     try {
       const [aRes, cRes, tRes, cfgRes, olRes, grpRes, dailyRes, papersRes, fbRes, wholeRes, annRes] = await Promise.all([
         api.getAdminAnalytics(),
-        api.listAdminCourses(),
+        api.listAdminCourses(undefined, true),
         api.listTasks(),
         api.getCloudConfig(),
         api.getEmbeddedOpenlistStatus().catch(() => null),
@@ -212,6 +232,7 @@ export const AdminPage: React.FC = () => {
         api.getWholeSiteCalibrationStatus().catch(() => null),
         api.getAdminAnnouncement().catch(() => null),
       ]);
+      if (seq !== loadSequence.current) return;
       setAdminLocked(false);
       setLockReason('');
       setAnalytics(aRes);
@@ -271,15 +292,9 @@ export const AdminPage: React.FC = () => {
         return next;
       });
 
-      if (!calCourseId && cRes.items[0]) {
-        const c0 = cRes.items[0];
-        setCalCourseId(c0.id);
-        if (c0.episodes[0]) {
-          setCalEpisodeId(c0.episodes[0].id);
-          setCalQuestions(c0.episodes[0].questions);
-        }
-      }
+      setCalCourseId(previous => cRes.items.some(c => c.id === previous) ? previous : cRes.items[0]?.id ?? '');
     } catch (e) {
+      if (seq !== loadSequence.current) return;
       const msg = (e as Error).message || '';
       if (/登录|权限|管理员|401|403/.test(msg)) {
         setAdminLocked(true);
@@ -288,9 +303,9 @@ export const AdminPage: React.FC = () => {
         showToast(msg);
       }
     } finally {
-      setRefreshing(false);
+      if (seq === loadSequence.current) setRefreshing(false);
     }
-  }, [calCourseId, showToast]);
+  }, [showToast]);
 
   useEffect(() => {
     void loadAll();
@@ -568,6 +583,7 @@ export const AdminPage: React.FC = () => {
     if (!calCourseId || !calEpisodeId) return;
     try {
       await api.saveCalibratedQuestions(calCourseId, calEpisodeId, { questions: calQuestions });
+      setCalEpisodes(episodes => episodes.map(ep => ep.id === calEpisodeId ? { ...ep, questions: calQuestions } : ep));
       showToast('题目与时间轴校准已保存并实时推送到播放页');
       await loadAll();
     } catch (e) {
@@ -3501,15 +3517,7 @@ export const AdminPage: React.FC = () => {
             <div className="flex flex-wrap items-center gap-2.5">
               <select
                 value={calCourseId}
-                onChange={(e) => {
-                  const cid = e.target.value;
-                  setCalCourseId(cid);
-                  const found = courses.find((c) => c.id === cid);
-                  if (found?.episodes[0]) {
-                    setCalEpisodeId(found.episodes[0].id);
-                    setCalQuestions(found.episodes[0].questions);
-                  }
-                }}
+                onChange={(e) => setCalCourseId(e.target.value)}
                 className="rounded-lg bg-[#F6F7F8] border border-[#E3E5E7] px-3 py-1.5 outline-none max-w-sm"
               >
                 {courses.map((c) => (
@@ -3524,12 +3532,12 @@ export const AdminPage: React.FC = () => {
                 onChange={(e) => {
                   const eid = e.target.value;
                   setCalEpisodeId(eid);
-                  const found = courses.find((c) => c.id === calCourseId)?.episodes.find((ep) => ep.id === eid);
+                  const found = calEpisodes.find(ep => ep.id === eid);
                   if (found) setCalQuestions(found.questions);
                 }}
                 className="rounded-lg bg-[#F6F7F8] border border-[#E3E5E7] px-3 py-1.5 outline-none max-w-sm"
               >
-                {(courses.find((c) => c.id === calCourseId)?.episodes || []).map((ep) => (
+                {calEpisodes.map((ep) => (
                   <option key={ep.id} value={ep.id}>
                     {ep.code} · {ep.title}
                   </option>
@@ -3539,6 +3547,7 @@ export const AdminPage: React.FC = () => {
 
             <button
               onClick={() => void handleSaveCalibration()}
+              disabled={!calEpisodeId}
               className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[#FB7299] text-white font-semibold hover:opacity-90"
             >
               <Save className="w-3.5 h-3.5" />

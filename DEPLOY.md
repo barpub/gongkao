@@ -26,8 +26,9 @@ docker compose logs -f
 > ```
 
 - **持久化数据卷**（升级重建容器不丢失数据）：
-  - `./backend/data`：全部课程库、分享源、播放统计、用户笔记（首次启动若目录为空，会自动复制镜像内置的 135 门课程数据 `store.json`）。
+  - `./backend/data`：课程库、分享源、账号、播放统计、用户作答与笔记。迁移已有网站时，停服后将此目录复制到服务器再启动。空目录首次启动会生成演示课程。
   - `./openlist/data`：内嵌 OpenList 的 OAuth 挂载与配置数据。
+  - `./downloads`：可选的客户端发行包目录。存在 Android APK 或 Linux DEB 时，网站公告会显示客户端下载入口。
 
 ---
 
@@ -68,4 +69,4 @@ systemctl restart kaogong     # 修改 backend/.env 后重启生效
 2. **防火墙放行**：云服务器安全组放行 `3001` 端口（或配置 Nginx 反代后仅放行 `80/443`）。`5244`（内嵌 OpenList）默认仅本机可访问，由后台自动调用，无需对公网开放。
 3. **配置 HTTPS 域名（推荐）**：参考 [deploy/nginx.conf.example](deploy/nginx.conf.example)，配置好域名后建议在环境变量中填写 `PUBLIC_BASE_URL=https://你的域名`。
 4. **开启平台内直接播放**：登录 `/admin` → 切到 **「③ 网盘播放引擎」** → 一键挂载百度网盘 OAuth `refresh_token`（长期自动续期）或填写 `BAIDU_COOKIE`，实时生效无需重启。
-5. **数据备份**：定期备份 `backend/data/store.json` 与 `openlist/data/` 即可完整恢复全站数据。
+5. **数据备份**：保留 `backend/data/store.json` 和其活动快照 `backend/data/store.json.activity.json` 的同一版本，并备份 `openlist/data/`。重建 Android 应用时必须备份并继续使用首次发行的 `client/android/app/kaogong-release.jks` 和 `client/android/key.properties`。把 Android ARM64/ARMv7 APK 和 Linux x64 DEB 放入 `downloads/` 后，公告会自动显示安装入口。第一次打开客户端会显示需要连接的网站地址。

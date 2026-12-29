@@ -136,6 +136,35 @@ export interface Course {
   episodes: Episode[];
 }
 
+export type CourseCard = Pick<Course,
+  'id' | 'title' | 'examCategory' | 'subject' | 'subjectLabel' | 'module' | 'isSeries' | 'teacher' | 'views' | 'updatedAt' | 'coverGradient'
+> & {
+  episodeCount: number;
+  questionCount: number;
+  firstEpisode?: Pick<Episode, 'id' | 'durationSec' | 'handoutFileName'>;
+  shareSource: Pick<ShareSource, 'provider' | 'shareUrl' | 'folderPath'>;
+};
+
+export type PlaylistEpisode = Pick<Episode, 'id' | 'code' | 'title' | 'durationSec' | 'handoutFileName'> & {
+  questionCount: number;
+};
+
+export type PlayerCourse = Omit<Course, 'episodes'> & { episodes: PlaylistEpisode[] };
+
+export interface StudyAnswer {
+  courseId: string;
+  episodeId: string;
+  questionId: number;
+  answer: string;
+  updatedAt: string;
+}
+
+export interface ClientDownload {
+  platform: 'android-arm64' | 'android-arm' | 'linux-x64';
+  url: string;
+  size: number;
+}
+
 export interface StreamInfo {
   mode: 'hls_m3u8' | 'proxy_stream' | 'direct_url' | 'share_redirect' | 'demo_canvas';
   streamUrl: string;
@@ -397,6 +426,7 @@ export interface PublicSiteStats {
 }
 
 export interface SiteOverviewResponse {
+  downloads?: ClientDownload[];
   announcement: SiteAnnouncement;
   stats: PublicSiteStats;
 }

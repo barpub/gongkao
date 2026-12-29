@@ -30,4 +30,5 @@ services:
       STREAM_ALLOWED_HOSTS: "${STREAM_ALLOWED_HOSTS:-}"
     volumes:
       - ./backend/data:/app/backend/data
+      - ./downloads:/app/downloads:ro
       - ./openlist/data:/app/openlist/data

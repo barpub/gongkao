@@ -6,7 +6,7 @@ import { useApp } from '../context/AppContext';
 import { HandoutTransferModal } from '../components/HandoutTransferModal';
 import { PapersZonePanel } from '../components/PapersZonePanel';
 import { HandoutsZonePanel } from '../components/HandoutsZonePanel';
-import { CLOUD_PROVIDER_META, type CloudProvider, type Course, type WatchHistoryItem } from '../types';
+import { CLOUD_PROVIDER_META, type CloudProvider, type CourseCard, type WatchHistoryItem } from '../types';
 
 const EXAM_CATEGORIES = [
   { id: 'all', label: '全部考试' },
@@ -57,11 +57,14 @@ const YEAR_FILTERS = [
   { id: '2026', label: '2026考季' },
 ];
 
+const PAGE_SIZE = 24;
+type CourseLoad = 'initial' | 'refresh' | 'more' | 'all';
+
 export const HomePage: React.FC = () => {
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
   const { user, configuredProviders, shareProviders, subscribeShareUpdates, subscribeSseReconnect, showToast } = useApp();
-  const reqSeqRef = useRef(0);
+  const requestRef = useRef<AbortController | null>(null);
 
   const initialTab = searchParams.get('tab');
   const [activeExam, setActiveExam] = useState(
@@ -75,10 +78,13 @@ export const HomePage: React.FC = () => {
   const [sortBy, setSortBy] = useState('hot');
   const [keyword, setKeyword] = useState(searchParams.get('q') || '');
 
-  const [courses, setCourses] = useState<Course[]>([]);
+  const [visibleCourses, setVisibleCourses] = useState<CourseCard[]>([]);
+  const [total, setTotal] = useState(0);
+  const [collections, setCollections] = useState<{ name: string; count: number }[]>([]);
+  const pagination = useRef({ order: '', count: 0, expanded: false });
   const [latestHistory, setLatestHistory] = useState<WatchHistoryItem | null>(null);
   const [loading, setLoading] = useState(true);
-  const [visibleLimit, setVisibleLimit] = useState(24);
+  const [loadingMore, setLoadingMore] = useState(false);
 
   const [transferTarget, setTransferTarget] = useState<{
     courseId: string;
@@ -99,62 +105,80 @@ export const HomePage: React.FC = () => {
 
   const isSpecialZone = activeExam === '真题区' || activeExam === '讲义区';
 
-  const loadData = useCallback(async (silent = false) => {
-    if (activeExam === '真题区' || activeExam === '讲义区') {
+  const loadData = useCallback(async (mode: CourseLoad = 'initial') => {
+    requestRef.current?.abort();
+    const append = mode === 'more' || mode === 'all';
+    setLoadingMore(append);
+    if (isSpecialZone) {
       setLoading(false);
       return;
     }
-    const seq = ++reqSeqRef.current;
-    if (!silent) setLoading(true);
-    try {
-      const [courseRes, historyRes] = await Promise.all([
-        api.listCourses({
-          exam: activeExam,
-          subject: activeSubject,
-          module: activeModule,
-          q: keyword.trim() || undefined,
-          seriesOnly: onlySeries,
-          compact: true,
-          sort: sortBy,
-        }),
-        api.listHistory().catch(() => ({ items: [] as WatchHistoryItem[] })),
-      ]);
-      if (seq !== reqSeqRef.current) return;
-      setCourses(courseRes.items);
-      setLatestHistory(historyRes.items[0] || null);
-    } catch (e) {
-      if (seq !== reqSeqRef.current) return;
-      if (!silent) showToast((e as Error).message);
-    } finally {
-      if (seq === reqSeqRef.current) setLoading(false);
+    const controller = new AbortController();
+    requestRef.current = controller;
+    if (mode === 'initial') {
+      setLoading(true);
+      pagination.current = { order: '', count: 0, expanded: false };
     }
-  }, [activeExam, activeSubject, activeModule, keyword, onlySeries, sortBy, showToast]);
+    const { order, count, expanded } = pagination.current;
+    const showAll = mode === 'all' || (mode === 'refresh' && expanded);
+    const limit = mode === 'refresh' ? Math.max(PAGE_SIZE, count) : PAGE_SIZE;
+    try {
+      const result = await api.listCourseCards({
+        exam: activeExam,
+        subject: activeSubject,
+        module: activeModule,
+        q: keyword.trim() || undefined,
+        seriesOnly: onlySeries,
+        sort: sortBy,
+        collection: activeCollection,
+        year: activeYear,
+        offset: append ? count : 0,
+        order,
+        limit: showAll ? 'all' : limit,
+      }, controller.signal);
+      if (controller.signal.aborted) return;
+      pagination.current = { order: result.order, count: result.start + result.items.length, expanded: showAll };
+      setVisibleCourses(previous => result.start ? previous.concat(result.items) : result.items);
+      setTotal(result.total);
+      setCollections(result.collections);
+    } catch (e) {
+      if (!controller.signal.aborted && mode !== 'refresh') showToast((e as Error).message);
+    } finally {
+      if (!controller.signal.aborted) {
+        setLoading(false);
+        setLoadingMore(false);
+      }
+    }
+  }, [activeExam, activeSubject, activeModule, activeCollection, activeYear, keyword, onlySeries, sortBy, isSpecialZone, showToast]);
 
   useEffect(() => {
-    setVisibleLimit(24);
-  }, [activeExam, activeSubject, activeModule, activeCollection, activeYear, onlySeries, sortBy, keyword]);
-
-  useEffect(() => {
-    void loadData(false);
-  }, [loadData, user?.id]);
-
-  // 网盘分享链接发生变化或 SSE 重连时，静默刷新首页（不闪烁骨架屏）
-  useEffect(() => {
-    const offShare = subscribeShareUpdates(() => {
-      void loadData(true);
-    });
-    const offReconnect = subscribeSseReconnect(() => {
-      void loadData(true);
-    });
-    const activeDrivesText = (shareProviders.length ? shareProviders : configuredProviders)
-    .map((p) => CLOUD_PROVIDER_META[p].short)
-    .join(' / ');
-
-  return () => {
+    void loadData();
+    const offShare = subscribeShareUpdates(() => void loadData('refresh'));
+    const offReconnect = subscribeSseReconnect(() => void loadData('refresh'));
+    return () => {
+      requestRef.current?.abort();
       offShare();
       offReconnect();
     };
   }, [subscribeShareUpdates, subscribeSseReconnect, loadData]);
+
+  useEffect(() => {
+    if (isSpecialZone) return;
+    let current = true;
+    const refresh = () => {
+      if (document.hidden) return;
+      void api.listHistory(1).then(({ items }) => {
+        if (current) setLatestHistory(items[0] ?? null);
+      }).catch(() => {});
+    };
+    setLatestHistory(null);
+    refresh();
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      current = false;
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [isSpecialZone, user?.id]);
 
   const subCfg = EXAM_SUB_CONFIG[activeExam] || EXAM_SUB_CONFIG.all;
 
@@ -188,46 +212,18 @@ export const HomePage: React.FC = () => {
   };
 
   const collectionFilters = useMemo(() => {
-    const counts = new Map<string, number>();
-    let has360 = false;
-    for (const c of courses) {
-      if (c.id.startsWith('bd-360-')) {
-        has360 = true;
-        continue;
-      }
-      const m = c.title.match(/^【([^·】]+)·/);
-      if (m?.[1]) {
-        counts.set(m[1], (counts.get(m[1]) || 0) + 1);
-      }
-    }
-    const dynamic = [...counts.entries()]
-      .sort((a, b) => b[1] - a[1])
-      .map(([name, count]) => ({ id: name, label: `${name} (${count})` }));
+    const has360 = collections.some(item => item.name === '360全程');
+    const dynamic = collections
+      .filter(item => item.name !== '360全程')
+      .map(({ name, count }) => ({ id: name, label: `${name} (${count})` }));
     return [
       { id: 'all', label: '全部来源' },
       ...(has360 ? [{ id: '360全程', label: '2027全程360' }] : []),
       ...dynamic,
     ];
-  }, [courses]);
+  }, [collections]);
 
-  const visibleCourses = useMemo(() => {
-    return courses.filter((c) => {
-      if (activeCollection !== 'all') {
-        if (activeCollection === '360全程') {
-          if (!c.id.startsWith('bd-360-')) return false;
-        } else if (!c.title.startsWith(`【${activeCollection}·`)) {
-          return false;
-        }
-      }
-      if (activeYear !== 'all') {
-        const hit = c.title.includes(activeYear) || (c.shareSource?.folderPath || '').includes(activeYear);
-        if (!hit) return false;
-      }
-      return true;
-    });
-  }, [courses, activeCollection, activeYear]);
-
-  const heroCourse = visibleCourses[0] || courses[0];
+  const heroCourse = visibleCourses[0];
 
   const activeDrivesText = (shareProviders.length ? shareProviders : configuredProviders)
     .map((p) => CLOUD_PROVIDER_META[p].short)
@@ -242,11 +238,7 @@ export const HomePage: React.FC = () => {
             {EXAM_CATEGORIES.map((e) => {
               const isZoneTab = e.id === '真题区' || e.id === '讲义区';
               const isActive = activeExam === e.id;
-              const activeDrivesText = (shareProviders.length ? shareProviders : configuredProviders)
-    .map((p) => CLOUD_PROVIDER_META[p].short)
-    .join(' / ');
-
-  return (
+              return (
                 <button
                   key={e.id}
                   onClick={() => handleSelectExam(e.id)}
@@ -374,7 +366,9 @@ export const HomePage: React.FC = () => {
         <div className="relative rounded-2xl overflow-hidden border border-[#E3E5E7] bg-[#141822] text-white min-h-[250px] flex flex-col justify-between p-5 sm:p-6 shadow-xs">
           {heroCourse && (
             <img
-              src={`/api/courses/${heroCourse.id}/cover`}
+              src={`/api/courses/${heroCourse.id}/cover?size=card&v=${encodeURIComponent(heroCourse.updatedAt)}`}
+              fetchPriority="high"
+              decoding="async"
               alt=""
               className="absolute inset-0 w-full h-full object-cover opacity-30 pointer-events-none"
             />
@@ -409,13 +403,13 @@ export const HomePage: React.FC = () => {
               <Play className="w-4 h-4 fill-current" />
               立即开始刷课
             </button>
-            {heroCourse?.episodes[0] && (
+            {heroCourse?.firstEpisode && (
               <button
                 onClick={() =>
                   setTransferTarget({
                     courseId: heroCourse.id,
-                    episodeId: heroCourse.episodes[0].id,
-                    fileName: heroCourse.episodes[0].handoutFileName,
+                    episodeId: heroCourse.firstEpisode!.id,
+                    fileName: heroCourse.firstEpisode!.handoutFileName,
                     providers: heroCourse.shareSource?.provider ? [heroCourse.shareSource.provider] : configuredProviders,
                   })
                 }
@@ -536,10 +530,10 @@ export const HomePage: React.FC = () => {
             <h2 className="font-bold text-base text-[#18191C]">
               {EXAM_CATEGORIES.find((e) => e.id === activeExam)?.label || '全部考试'} · 精选网盘精讲课程
             </h2>
-            <span className="text-xs text-[#61666D]">共 {visibleCourses.length} 门课程</span>
+            <span className="text-xs text-[#61666D]">共 {total} 门课程</span>
           </div>
           <div className="flex items-center gap-3 text-xs">
-            <button onClick={() => loadData(false)} className="inline-flex items-center gap-1 text-[#61666D] hover:text-[#00AEEC]">
+            <button onClick={() => loadData()} className="inline-flex items-center gap-1 text-[#61666D] hover:text-[#00AEEC]">
               <RefreshCw className={`w-3.5 h-3.5 ${loading ? 'animate-spin' : ''}`} />
               刷新
             </button>
@@ -573,12 +567,10 @@ export const HomePage: React.FC = () => {
         ) : (
           <>
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-4">
-            {visibleCourses.slice(0, visibleLimit).map((c) => {
-              const firstEp = c.episodes[0];
-              const totalEp = c.episodeCount ?? c.episodes.length;
-              const totalQ =
-                c.questionCount ??
-                c.episodes.reduce((acc, ep) => acc + (ep.questionBankRef?.questionCount || ep.questions.length), 0);
+            {visibleCourses.map((c) => {
+              const firstEp = c.firstEpisode;
+              const totalEp = c.episodeCount;
+              const totalQ = c.questionCount;
               const providerKey = c.shareSource?.provider || 'quark';
               const providerMeta = CLOUD_PROVIDER_META[providerKey];
               const examBg =
@@ -590,11 +582,7 @@ export const HomePage: React.FC = () => {
                       ? 'bg-[#00AEEC]'
                       : 'bg-indigo-500';
 
-              const activeDrivesText = (shareProviders.length ? shareProviders : configuredProviders)
-    .map((p) => CLOUD_PROVIDER_META[p].short)
-    .join(' / ');
-
-  return (
+              return (
                 <article
                   key={c.id}
                   className="group rounded-xl bg-white border border-[#E3E5E7] hover:border-[#00AEEC]/70 overflow-hidden shadow-xs transition-all flex flex-col"
@@ -604,7 +592,9 @@ export const HomePage: React.FC = () => {
                     className={`relative aspect-video bg-gradient-to-br ${c.coverGradient || 'from-[#1D2B45] to-[#111827]'} text-white p-3 flex flex-col justify-between cursor-pointer overflow-hidden`}
                   >
                     <img
-                      src={`/api/courses/${c.id}/cover`}
+                      src={`/api/courses/${c.id}/cover?size=card&v=${encodeURIComponent(c.updatedAt)}`}
+                      width={480}
+                      height={270}
                       alt={c.title}
                       loading="lazy"
                       decoding="async"
@@ -691,16 +681,18 @@ export const HomePage: React.FC = () => {
               );
             })}
           </div>
-          {visibleCourses.length > visibleLimit && (
+          {visibleCourses.length < total && (
             <div className="flex flex-wrap items-center justify-center gap-2.5 pt-2">
               <button
-                onClick={() => setVisibleLimit((n) => n + 24)}
+                disabled={loadingMore}
+                onClick={() => loadData('more')}
                 className="px-5 py-2 rounded-xl bg-white border border-[#E3E5E7] hover:border-[#00AEEC] hover:text-[#00AEEC] text-xs font-semibold text-[#18191C] shadow-xs transition-colors"
               >
-                加载更多课程（已显示 {Math.min(visibleLimit, visibleCourses.length)} / {visibleCourses.length} 门）
+                {loadingMore ? '加载中…' : '加载更多课程'}（已显示 {visibleCourses.length} / {total} 门）
               </button>
               <button
-                onClick={() => setVisibleLimit(visibleCourses.length)}
+                disabled={loadingMore}
+                onClick={() => loadData('all')}
                 className="px-3.5 py-2 rounded-xl bg-[#F6F7F8] hover:bg-[#E3E5E7] text-xs text-[#61666D] transition-colors"
               >
                 全部展开

@@ -65,6 +65,57 @@ test('课程筛选、六大分类、多网盘、选集、题目时间轴与申�
   await json('/courses/c1/episodes/unknown/stream-info', {}, 404);
 });
 
+test('首页按合集和年份分页，排序变化时重新返回已显示的课程', async t => {
+  const { json } = await fixture(t);
+  const first = await json('/courses?view=home&limit=2');
+  assert.equal(first.items.length, 2);
+  const next = await json('/courses?view=home&limit=2&offset=2&order=' + first.order);
+  assert.equal(next.start, 2);
+  assert.deepEqual(first.items.concat(next.items), (await json('/courses?view=cards&pageSize=4')).items);
+  const body = { ...demoSource, title: '【合集甲·练习】专项训练', folderPath: '/2027/职测' };
+  const { course } = await json('/admin/sources', { method: 'POST', body });
+  const changed = await json('/courses?view=home&limit=2&offset=2&order=' + first.order);
+  assert.equal(changed.start, 0);
+  assert.equal(changed.items.length, 4);
+  assert.deepEqual(changed.collections, [{ name: '合集甲', count: 1 }]);
+  const filtered = await json('/courses?view=home&collection=合集甲&year=2027');
+  assert.deepEqual(filtered.items.map(item => item.id), [course.id]);
+  assert.equal((await json('/courses?view=home&collection=合集甲&year=2026')).total, 0);
+  const rest = await json('/courses?view=home&limit=all&offset=4&order=' + changed.order);
+  assert.equal(rest.items.length + 4, changed.total);
+});
+
+test('Flutter 共用精简课程接口与登录后同步答案，修订题目不再显示旧答题记录', async t => {
+  const api = await fixture(t);
+  const cards = await api.json('/courses?view=cards&page=1&pageSize=2&compact=true');
+  assert.equal(cards.items.length, 2);
+  assert.ok(cards.items[0].firstEpisode.id);
+  assert.equal(cards.items[0].episodes, undefined);
+  const { token } = await api.login('13700000222');
+  const { course } = await api.json('/courses/c1');
+  const ep = course.episodes.find(item => item.questions.some(question => question.options));
+  const q = ep.questions.find(item => item.options);
+  const initial = await api.json('/answers', { token, method: 'PUT', body: {
+    courseId: course.id, episodeId: ep.id, questionId: q.id, answer: q.correct, stem: q.stem,
+  } });
+  assert.equal(initial.incorrect, false);
+  assert.equal((await api.json('/answers?courseId=' + course.id + '&episodeId=' + ep.id, { token })).items[0].answer, q.correct);
+  const wrongPick = q.options.find(option => option.key !== q.correct).key;
+  const retried = await api.json('/answers', { token, method: 'PUT', body: {
+    courseId: course.id, episodeId: ep.id, questionId: q.id, answer: wrongPick, stem: q.stem,
+  } });
+  assert.equal(retried.incorrect, true);
+  assert.equal((await api.json('/wrongbook', { token })).items.length, 1);
+  assert.deepEqual(await api.json('/wrongbook?view=count', { token }), { count: 1 });
+  await api.json('/admin/courses/' + course.id + '/episodes/' + ep.id + '/questions', { method: 'PUT', body: {
+    questions: ep.questions.map(item => item.id === q.id ? { ...item, stem: item.stem + ' 修订版' } : item),
+  } });
+  assert.equal((await api.json('/answers?courseId=' + course.id + '&episodeId=' + ep.id, { token })).items.length, 0);
+  await api.json('/answers', { token: 'invalid', method: 'PUT', body: {
+    courseId: course.id, episodeId: ep.id, questionId: q.id, answer: q.correct, stem: q.stem,
+  } }, 401);
+});
+
 test('演示码登录、个人资料持久化、备份与账号隔离', async t => {
   const api = await fixture(t);
   const phone = '13800138920';
@@ -151,6 +202,7 @@ test('错题本新增、幂等重试、筛选、分模块统计、掌握状态�
   assert.equal((await json('/wrongbook?onlyUnmastered=true', { token })).items.length, 0);
   assert.equal((await json('/wrongbook?subject=shenlun', { token })).items.length, 0);
   assert.equal((await json('/wrongbook', { token })).stats.mastered, 1);
+  assert.deepEqual(await json('/wrongbook?view=count', { token }), { count: 0 });
   await json(path, { method: 'DELETE', token });
   assert.equal((await json('/wrongbook', { token })).stats.total, 0);
 });

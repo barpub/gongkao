@@ -1,6 +1,7 @@
 import { randomBytes, randomInt, randomUUID, scryptSync, timingSafeEqual } from 'node:crypto';
 import { Router, type Request } from 'express';
 import { z } from 'zod';
+import { imageProcessor } from './images.js';
 import { ApiError, sha256, type Account, type Database } from './model.js';
 import type { JsonStore } from './store.js';
 import { text } from './validation.js';
@@ -72,7 +73,7 @@ function verifyPassword(password: string, stored: string): boolean {
   return actual.length === expected.length && timingSafeEqual(actual, expected);
 }
 
-function renderCaptchaSvg(code: string): string {
+function renderCaptchaSvg(code: string): Buffer {
   const palette = ['#FB7299', '#00AEEC', '#6366F1', '#10B981', '#F59E0B', '#EC4899', '#0284C7'];
   const lines = Array.from({ length: 5 }, () => {
     const x1 = randomInt(0, 35);
@@ -98,7 +99,7 @@ function renderCaptchaSvg(code: string): string {
     })
     .join('');
   const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="120" height="42" viewBox="0 0 120 42"><rect width="120" height="42" rx="8" fill="#F6F7F8"/>${lines}${dots}${chars}</svg>`;
-  return `data:image/svg+xml;base64,${Buffer.from(svg, 'utf8').toString('base64')}`;
+  return Buffer.from(svg, 'utf8');
 }
 
 export function extractBearer(req: Request): string | undefined {
@@ -154,7 +155,7 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
     }
   };
 
-  router.get('/auth/captcha', (_req, res) => {
+  router.get('/auth/captcha', async (req, res) => {
     const now = Date.now();
     prune(now);
     if (captchas.size >= 500) {
@@ -166,10 +167,13 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
       code += CAPTCHA_CHARS[randomInt(0, CAPTCHA_CHARS.length)];
     }
     const captchaId = randomBytes(16).toString('base64url');
+    const svg = renderCaptchaSvg(code);
+    const png = req.query.format === 'png' ? await (await imageProcessor())(svg, { density: 144 }).png().toBuffer() : undefined;
     captchas.set(captchaId, { answer: code, expiresAt: now + CAPTCHA_TTL_MS });
     res.json({
       captchaId,
-      svgDataUrl: renderCaptchaSvg(code),
+      ...(png ? { pngDataUrl: 'data:image/png;base64,' + png.toString('base64') }
+        : { svgDataUrl: 'data:image/svg+xml;base64,' + svg.toString('base64') }),
       expiresInSec: Math.round(CAPTCHA_TTL_MS / 1000),
     });
   });
@@ -189,7 +193,7 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
 
     const pwHash = hashPassword(password);
     const token = randomBytes(32).toString('base64url');
-    const user = await store.update(db => {
+    const user = await store.updateActivity('accounts', db => {
       if (db.accounts.some(a => a.user.phone.toLowerCase() === normalized.toLowerCase())) {
         throw new ApiError(409, '该账号已注册，请直接切换到登录');
       }
@@ -242,7 +246,7 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
       }
       passFailByKey.delete(key);
       const token = randomBytes(32).toString('base64url');
-      const user = await store.update(db => {
+      const user = await store.updateActivity('accounts', db => {
         let row = db.accounts.find(item => item.user.phone === username);
         if (!row) {
           row = {
@@ -280,7 +284,7 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
     passFailByKey.delete(key);
 
     const token = randomBytes(32).toString('base64url');
-    const user = await store.update(db => {
+    const user = await store.updateActivity('accounts', db => {
       const row = db.accounts.find(a => a.user.id === matched.user.id);
       if (!row) throw new ApiError(401, '账号不存在');
       row.sessions = row.sessions.filter(session => session.expiresAt > now).slice(-7);
@@ -336,7 +340,7 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
     otps.delete(phone);
 
     const token = randomBytes(32).toString('base64url');
-    const user = await store.update(db => {
+    const user = await store.updateActivity('accounts', db => {
       let row = db.accounts.find(item => item.user.phone === phone);
       if (!row) {
         row = {
@@ -387,7 +391,7 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
     adminFailByIp.delete(ip);
 
     const token = randomBytes(32).toString('base64url');
-    const user = await store.update(db => {
+    const user = await store.updateActivity('accounts', db => {
       let row = db.accounts.find(item => item.user.phone === phone);
       if (!row) {
         row = {
@@ -419,7 +423,7 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
     const token = extractBearer(req);
     if (token) {
       const hash = sha256(token);
-      await store.update(db => {
+      await store.updateActivity('accounts', db => {
         for (const row of db.accounts) {
           row.sessions = row.sessions.filter(session => session.hash !== hash);
         }
@@ -435,13 +439,13 @@ export function authRoutes(store: JsonStore, env: NodeJS.ProcessEnv = process.en
 
   router.put('/user/profile', async (req, res) => {
     const changes = profile.parse(req.body);
-    const user = await store.update(db => Object.assign(account(req, db).user, changes));
+    const user = await store.updateActivity('accounts', db => Object.assign(account(req, db).user, changes));
     res.json({ user });
   });
 
   router.get('/user/backup', (req, res) => {
-    const { user, history, notes, wrongbook } = account(req, store.data);
-    res.json({ schema: 'kaogong-user-backup/v1', exportedAt: new Date().toISOString(), user, history, notes, wrongbook });
+    const { user, history, notes, wrongbook, answers } = account(req, store.data);
+    res.json({ schema: 'kaogong-user-backup/v1', exportedAt: new Date().toISOString(), user, history, notes, wrongbook, answers });
   });
   return router;
 }

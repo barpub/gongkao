@@ -7,6 +7,7 @@ import {
   subscribeShareEvents,
 } from '../services/api';
 import type {
+  ClientDownload,
   CloudProvider,
   PublicSiteStats,
   ShareUpdatedEvent,
@@ -28,6 +29,7 @@ interface AppContextValue {
   activeCloudProvider: CloudProvider;
   siteAnnouncement: SiteAnnouncement | null;
   siteStats: PublicSiteStats | null;
+  downloads: ClientDownload[];
   refreshSiteOverview: () => Promise<void>;
   refreshCloudProviders: () => Promise<void>;
   subscribeShareUpdates: (listener: ShareListener) => () => void;
@@ -63,6 +65,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
   const [activeCloudProvider, setActiveCloudProvider] = useState<CloudProvider>('baidu');
   const [siteAnnouncement, setSiteAnnouncement] = useState<SiteAnnouncement | null>(null);
   const [siteStats, setSiteStats] = useState<PublicSiteStats | null>(null);
+  const [downloads, setDownloads] = useState<ClientDownload[]>([]);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [loginModalOpen, setLoginModalOpen] = useState(false);
 
@@ -84,6 +87,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
       const res = await api.getSiteOverview();
       setSiteAnnouncement(res.announcement);
       setSiteStats(res.stats);
+      setDownloads(res.downloads ?? []);
     } catch {
       // keep previous state on transient network error
     }
@@ -102,8 +106,8 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
 
   const refreshWrongCount = useCallback(async () => {
     try {
-      const { stats } = await api.listWrongbook();
-      setWrongCount(Math.max(0, stats.total - stats.mastered));
+      const { count } = await api.getWrongCount();
+      setWrongCount(count);
     } catch {
       setWrongCount(0);
     }
@@ -294,6 +298,7 @@ export const AppProvider: React.FC<{ children: React.ReactNode }> = ({ children 
         activeCloudProvider,
         siteAnnouncement,
         siteStats,
+        downloads,
         refreshSiteOverview,
         refreshCloudProviders,
         subscribeShareUpdates,

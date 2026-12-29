@@ -4,6 +4,7 @@ import type {
   CloudConfigView,
   CloudProvider,
   Course,
+  CourseCard,
   CourseQuestion,
   EmbeddedOpenlistStatus,
   Episode,
@@ -18,6 +19,7 @@ import type {
   PaperFilesResponse,
   ParseTask,
   PlaybackMode,
+  PlayerCourse,
   PublicSiteStats,
   ShareLinkGroup,
   ShareSource,
@@ -25,6 +27,7 @@ import type {
   ShenlunMaterialPage,
   SiteAnnouncement,
   SiteOverviewResponse,
+  StudyAnswer,
   StreamInfo,
   UserProfile,
   WatchHistoryItem,
@@ -74,6 +77,27 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     throw new Error(msg);
   }
   return res.json() as Promise<T>;
+}
+
+interface CourseFilters {
+  exam?: string;
+  subject?: string;
+  module?: string;
+  q?: string;
+  seriesOnly?: boolean;
+  compact?: boolean;
+  sort?: string;
+}
+
+function courseListPath(params?: CourseFilters, sp = new URLSearchParams()) {
+  if (params?.exam && params.exam !== 'all') sp.set('exam', params.exam);
+  if (params?.subject && params.subject !== '全部科目') sp.set('subject', params.subject);
+  if (params?.module && params.module !== '全部模块') sp.set('module', params.module);
+  if (params?.q) sp.set('q', params.q);
+  if (params?.seriesOnly) sp.set('seriesOnly', 'true');
+  if (params?.compact) sp.set('compact', 'true');
+  if (params?.sort) sp.set('sort', params.sort);
+  return sp.size ? '/api/courses?' + sp : '/api/courses';
 }
 
 export const api = {
@@ -143,25 +167,31 @@ export const api = {
   },
 
   // Courses & Zero-Local-Storage Streaming
-  listCourses(params?: {
-    exam?: string;
-    subject?: string;
-    module?: string;
-    q?: string;
-    seriesOnly?: boolean;
-    compact?: boolean;
-    sort?: string;
-  }) {
-    const sp = new URLSearchParams();
-    if (params?.exam && params.exam !== 'all') sp.set('exam', params.exam);
-    if (params?.subject && params.subject !== '全部科目') sp.set('subject', params.subject);
-    if (params?.module && params.module !== '全部模块') sp.set('module', params.module);
-    if (params?.q) sp.set('q', params.q);
-    if (params?.seriesOnly) sp.set('seriesOnly', 'true');
-    if (params?.compact) sp.set('compact', 'true');
-    if (params?.sort) sp.set('sort', params.sort);
-    const qs = sp.toString();
-    return request<{ items: Course[]; total: number }>(`/api/courses${qs ? `?${qs}` : ''}`);
+  listCourses(params?: CourseFilters) {
+    return request<{ items: Course[]; total: number }>(courseListPath(params));
+  },
+  listCourseCards(params: CourseFilters & {
+    collection: string; year: string; limit: number | 'all'; offset: number; order: string;
+  }, signal?: AbortSignal) {
+    const query = new URLSearchParams({
+      view: 'home', collection: params.collection, year: params.year, limit: String(params.limit),
+    });
+    if (params.offset) {
+      query.set('offset', String(params.offset));
+      query.set('order', params.order);
+    }
+    return request<{
+      items: CourseCard[]; total: number; order: string; start: number;
+      collections: { name: string; count: number }[];
+    }>(courseListPath(params, query), { signal });
+  },
+  getPlayerCourse(courseId: string, episodeId?: string | null, signal?: AbortSignal) {
+    const query = new URLSearchParams({ view: 'player' });
+    if (episodeId) query.set('episodeId', episodeId);
+    return request<{ course: PlayerCourse; episode?: Episode; resumeSec: number }>('/api/courses/' + encodeURIComponent(courseId) + '?' + query, { signal });
+  },
+  getEpisode(courseId: string, episodeId: string, signal?: AbortSignal) {
+    return request<{ episode: Episode }>('/api/courses/' + encodeURIComponent(courseId) + '/episodes/' + encodeURIComponent(episodeId), { signal });
   },
   getCourse(courseId: string) {
     return request<{ course: Course }>(`/api/courses/${encodeURIComponent(courseId)}`);
@@ -180,8 +210,9 @@ export const api = {
     return request<{ paper: ExamPaperCollection }>(`/api/papers/${encodeURIComponent(paperId)}`);
   },
   listAdminPapers(q?: string) {
-    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
-    return request<{ items: ExamPaperCollection[]; total: number; totalFiles: number }>(`/api/admin/papers${qs}`);
+    const query = new URLSearchParams({ compact: 'true' });
+    if (q) query.set('q', q);
+    return request<{ items: ExamPaperCollection[]; total: number; totalFiles: number }>('/api/admin/papers?' + query);
   },
   updateAdminPaper(
     paperId: string,
@@ -195,7 +226,7 @@ export const api = {
   deleteAdminPaper(paperId: string) {
     return request<{ ok: boolean }>(`/api/admin/papers/${encodeURIComponent(paperId)}`, { method: 'DELETE' });
   },
-  listPaperFiles(params?: { examType?: string; region?: string; year?: string; q?: string; page?: number; pageSize?: number }) {
+  listPaperFiles(params?: { examType?: string; region?: string; year?: string; q?: string; page?: number; pageSize?: number }, signal?: AbortSignal) {
     const sp = new URLSearchParams();
     if (params?.examType && params.examType !== 'all') sp.set('examType', params.examType);
     if (params?.region && params.region !== 'all') sp.set('region', params.region);
@@ -204,7 +235,7 @@ export const api = {
     if (params?.page) sp.set('page', String(params.page));
     if (params?.pageSize) sp.set('pageSize', String(params.pageSize));
     const qs = sp.toString();
-    return request<PaperFilesResponse>(`/api/papers/files${qs ? `?${qs}` : ''}`);
+    return request<PaperFilesResponse>('/api/papers/files?' + qs, { signal });
   },
   listHandoutLibrary(params?: {
     institution?: string;
@@ -214,7 +245,7 @@ export const api = {
     q?: string;
     page?: number;
     pageSize?: number;
-  }) {
+  }, signal?: AbortSignal) {
     const sp = new URLSearchParams();
     if (params?.institution && params.institution !== 'all') sp.set('institution', params.institution);
     if (params?.examCategory && params.examCategory !== 'all') sp.set('examCategory', params.examCategory);
@@ -224,7 +255,7 @@ export const api = {
     if (params?.page) sp.set('page', String(params.page));
     if (params?.pageSize) sp.set('pageSize', String(params.pageSize));
     const qs = sp.toString();
-    return request<HandoutLibraryResponse>(`/api/handouts/library${qs ? `?${qs}` : ''}`);
+    return request<HandoutLibraryResponse>('/api/handouts/library?' + qs, { signal });
   },
   getEpisodeNearbyHandouts(courseId: string, episodeId: string, q?: string) {
     const qs = q ? `?q=${encodeURIComponent(q)}` : '';
@@ -282,9 +313,11 @@ export const api = {
       body: JSON.stringify(payload || {}),
     });
   },
-  getEpisodeStreamInfo(courseId: string, episodeId: string) {
+  getEpisodeStreamInfo(courseId: string, episodeId: string, quality: string, signal: AbortSignal) {
+    const query = new URLSearchParams({ deferLinks: '1', quality });
     return request<StreamInfo>(
-      `/api/courses/${encodeURIComponent(courseId)}/episodes/${encodeURIComponent(episodeId)}/stream-info`
+      '/api/courses/' + encodeURIComponent(courseId) + '/episodes/' + encodeURIComponent(episodeId) + '/stream-info?' + query,
+      { signal }
     );
   },
   transferHandout(courseId: string, episodeId: string, provider: CloudProvider) {
@@ -305,8 +338,17 @@ export const api = {
   },
 
   // Watch History
-  listHistory() {
-    return request<{ items: WatchHistoryItem[] }>('/api/history');
+  listHistory(limit?: number) {
+    return request<{ items: WatchHistoryItem[] }>(limit ? '/api/history?limit=' + limit : '/api/history');
+  },
+  listAnswers(courseId: string, episodeId: string, signal?: AbortSignal) {
+    const query = new URLSearchParams({ courseId, episodeId });
+    return request<{ items: StudyAnswer[] }>('/api/answers?' + query, { signal });
+  },
+  saveAnswer(payload: Omit<StudyAnswer, 'updatedAt'> & { stem: string }) {
+    return request<{ item: StudyAnswer; incorrect: boolean }>('/api/answers', {
+      method: 'PUT', body: JSON.stringify(payload),
+    });
   },
   saveHistory(payload: {
     courseId: string;
@@ -375,6 +417,9 @@ export const api = {
   },
 
   // Wrongbook
+  getWrongCount() {
+    return request<{ count: number }>('/api/wrongbook?view=count');
+  },
   listWrongbook(params?: { subject?: string; onlyUnmastered?: boolean; q?: string }) {
     const sp = new URLSearchParams();
     if (params?.subject && params.subject !== 'all') sp.set('subject', params.subject);
@@ -791,9 +836,16 @@ export const api = {
   getAdminAnalytics() {
     return request<AnalyticsSummary>('/api/admin/analytics');
   },
-  listAdminCourses(q?: string) {
-    const qs = q ? `?q=${encodeURIComponent(q)}` : '';
-    return request<{ items: Course[]; total: number }>(`/api/admin/courses${qs}`);
+  listAdminCourses(q?: string, compact = false) {
+    const query = new URLSearchParams();
+    if (q) query.set('q', q);
+    if (compact) query.set('compact', 'true');
+    return request<{ items: Course[]; total: number }>('/api/admin/courses?' + query);
+  },
+  getCalibration(courseId: string, signal?: AbortSignal) {
+    return request<{ episodes: Pick<Episode, 'id' | 'code' | 'title' | 'questions'>[] }>(
+      '/api/admin/courses/' + encodeURIComponent(courseId) + '/calibration', { signal }
+    );
   },
   updateCourseControl(
     courseId: string,

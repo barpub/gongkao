@@ -10,3 +10,7 @@ backend/data/*.tmp
 openlist/openlist
 openlist/openlist.exe
 openlist/data/
+downloads/*.apk
+downloads/*.deb
+client/android/app/*.jks
+client/android/key.properties

@@ -12,13 +12,13 @@ import { type DeepLinkResolver, folderOfFilePath } from './deep-link.js';
 import type { EmbeddedOpenlist } from './embedded-openlist.js';
 import { autoCalibrateEpisodeFromHandout, WholeSiteCalibrator, type AutoCalibrateResult } from './handout-calibrator.js';
 import { locateNearbyHandouts, queryHandoutLibrary, queryPaperFiles } from './library.js';
-import { ApiError, byCourse, bySource, findEpisode, publicCourse, publicPaper, purgeCourses, purgePapersByShareUrl, type Database } from './model.js';
+import { ApiError, byCourse, bySource, findEpisode, publicCourse, publicPaper, purgeCourses, purgePapersByShareUrl, sha256, type CatalogEntry, type Database } from './model.js';
 import { loadQuestionBankFromCloud } from './question-bank-cloud.js';
 import { SmartShareImporter } from './smart-import.js';
 import type { SseHub } from './sse.js';
 import type { JsonStore } from './store.js';
 import type { StreamProxy } from './stream.js';
-import type { CloudProvider, Course, FeedbackCategory, FeedbackItem, ShareLinkGroup } from './types.js';
+import type { CloudProvider, CourseCard, Episode, FeedbackCategory, FeedbackItem, ShareLinkGroup } from './types.js';
 import {
   calibration,
   cloudConfigPatch,
@@ -108,9 +108,69 @@ function buildShareGroups(db: Database, watcher: ShareLinkWatcher): ShareLinkGro
   });
 }
 
-const countQuestions = (course: Course) =>
-  course.questionCount ??
-  course.episodes.reduce((sum, ep) => sum + (ep.questionBankRef?.questionCount || ep.questions.length), 0);
+// Catalog mutations publish a new episode array. Account updates and views share it.
+const episodeIndexes = new WeakMap<Episode[], { titles: string[]; questionCount: number }>();
+
+function episodeIndex(episodes: Episode[]) {
+  const cached = episodeIndexes.get(episodes);
+  if (cached) return cached;
+  const index = {
+    titles: episodes.map(ep => ep.title.toLowerCase()),
+    questionCount: episodes.reduce((total, ep) => total + (ep.questionBankRef?.questionCount || ep.questions.length), 0),
+  };
+  episodeIndexes.set(episodes, index);
+  return index;
+}
+
+function courseCard({ course, source }: CatalogEntry): CourseCard {
+  const { id, title, examCategory, subject, subjectLabel, module, isSeries, teacher, views, updatedAt, coverGradient, episodes } = course;
+  const first = episodes[0];
+  return {
+    id, title, examCategory, subject, subjectLabel, module, isSeries, teacher, views, updatedAt, coverGradient,
+    episodeCount: episodes.length,
+    questionCount: episodeIndex(episodes).questionCount,
+    firstEpisode: first && { id: first.id, durationSec: first.durationSec, handoutFileName: first.handoutFileName },
+    shareSource: { provider: source.provider, shareUrl: source.shareUrl, folderPath: source.folderPath },
+  };
+}
+
+function collectionName({ course }: CatalogEntry) {
+  if (course.id.startsWith('bd-360-')) return '360全程';
+  return course.title.match(/^【([^·】]+)·/)?.[1];
+}
+
+function homeCards(entries: CatalogEntry[], query: Record<string, unknown>) {
+  const collection = queryText(query.collection);
+  const year = queryText(query.year);
+  const counts = new Map<string, number>();
+  const filtered = entries.filter(entry => {
+    const name = collectionName(entry);
+    if (name) counts.set(name, (counts.get(name) ?? 0) + 1);
+    if (collection && collection !== 'all' && collection !== name) return false;
+    return !year || year === 'all' || entry.course.title.includes(year) || entry.source.folderPath?.includes(year);
+  });
+  const collections = Array.from(counts, ([name, count]) => ({ name, count }))
+    .sort((a, b) => b.count - a.count);
+  // Popularity or publishing changes can move a course across the page boundary.
+  // Replace the visible prefix in that case to avoid duplicates and omissions.
+  const order = sha256(JSON.stringify(filtered.map(entry => entry.course.id))).slice(0, 16);
+  const offset = Math.min(filtered.length, Math.max(0, Math.trunc(Number(query.offset)) || 0));
+  const limit = query.limit === 'all' ? filtered.length : Math.max(1, Math.trunc(Number(query.limit)) || 24);
+  const start = query.order === order ? offset : 0;
+  return { items: filtered.slice(start, offset + limit).map(courseCard), total: filtered.length, collections, order, start };
+}
+
+function publicEpisode(source: CatalogEntry['source'], episode: Episode): Episode {
+  if (!episode.handoutFiles?.length || source.liveMode !== 'live_share' ||
+      (source.provider !== 'baidu' && source.provider !== 'quark')) return episode;
+  const prefix = '/api/transfers/open-folder?sourceId=' + encodeURIComponent(source.id) + '&dir=';
+  return {
+    ...episode,
+    handoutFiles: episode.handoutFiles.map(file => file.folderPath
+      ? { ...file, transferUrl: prefix + encodeURIComponent(file.folderPath) }
+      : file),
+  };
+}
 
 export function courseRoutes(
   store: JsonStore,
@@ -130,7 +190,7 @@ export function courseRoutes(
     const exam = queryText(req.query.exam);
     const subject = queryText(req.query.subject);
     const module = queryText(req.query.module);
-    const q = queryText(req.query.q);
+    const q = queryText(req.query.q).toLowerCase();
     const series = queryText(req.query.seriesOnly) === 'true';
     const compact = queryText(req.query.compact) === 'true';
     const sort = queryText(req.query.sort);
@@ -142,16 +202,30 @@ export function courseRoutes(
       if (module && !['all', '全部模块', course.module].includes(module)) return false;
       if (series && !course.isSeries) return false;
       return matches(q, course.title, course.module, course.teacher, course.examCategory, course.subjectLabel)
-        || course.episodes.some(ep => matches(q, ep.title));
+        || episodeIndex(course.episodes).titles.some(title => title.includes(q));
     });
-
+    matched.sort(({ course: a }, { course: b }) => {
+      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+      if (pinDiff !== 0) return pinDiff;
+      if (sort === 'latest') return b.updatedAt.localeCompare(a.updatedAt);
+      if (sort === 'questions') return episodeIndex(b.episodes).questionCount - episodeIndex(a.episodes).questionCount;
+      return b.views - a.views;
+    });
+    if (req.query.view === 'home') {
+      res.json(homeCards(matched, req.query));
+      return;
+    }
+    if (req.query.view === 'cards') {
+      const page = Math.max(1, Math.trunc(Number(req.query.page)) || 1);
+      const pageSize = req.query.pageSize === undefined ? matched.length : Math.min(100, Math.max(1, Math.trunc(Number(req.query.pageSize)) || 24));
+      const start = (page - 1) * pageSize;
+      res.json({ items: matched.slice(start, start + pageSize).map(courseCard), total: matched.length });
+      return;
+    }
     const items = matched.map(entry => {
       const course = publicCourse(entry);
       const episodeCount = course.episodes.length;
-      const questionCount = course.episodes.reduce(
-        (sum, ep) => sum + (ep.questionBankRef?.questionCount || ep.questions.length),
-        0,
-      );
+      const { questionCount } = episodeIndex(course.episodes);
       if (compact) {
         const ep0 = course.episodes[0];
         return {
@@ -186,13 +260,6 @@ export function courseRoutes(
         episodes: course.episodes.map(({ handoutFiles: _hf, ...ep }) => ep),
       };
     });
-    items.sort((a, b) => {
-      const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
-      if (pinDiff !== 0) return pinDiff;
-      if (sort === 'latest') return b.updatedAt.localeCompare(a.updatedAt);
-      if (sort === 'questions') return countQuestions(b) - countQuestions(a);
-      return b.views - a.views;
-    });
     res.json({ items, total: items.length });
   });
   router.get('/courses/:courseId', (req, res) => {
@@ -201,19 +268,28 @@ export function courseRoutes(
       throw new ApiError(404, entry.source.errorMessage || '课程暂未上架或已隐藏');
     }
     const course = publicCourse(entry);
-    if (entry.source.liveMode === 'live_share' && (entry.source.provider === 'baidu' || entry.source.provider === 'quark')) {
-      const srcId = encodeURIComponent(entry.source.id);
-      for (const ep of course.episodes) {
-        if (ep.handoutFiles?.length) {
-          ep.handoutFiles = ep.handoutFiles.map(hf =>
-            hf.folderPath
-              ? { ...hf, transferUrl: `/api/transfers/open-folder?sourceId=${srcId}&dir=${encodeURIComponent(hf.folderPath)}` }
-              : hf,
-          );
-        }
-      }
+    if (req.query.view === 'player') {
+      const wanted = queryText(req.query.episodeId);
+      const resume = !wanted && req.get('authorization')
+        ? account(req, store.data).history.find(item => item.courseId === course.id) : undefined;
+      const selected = course.episodes.find(ep => ep.id === (wanted || resume?.episodeId)) ?? course.episodes[0];
+      const episodes = course.episodes.map(ep => ({
+        id: ep.id, code: ep.code, title: ep.title, durationSec: ep.durationSec, handoutFileName: ep.handoutFileName,
+        questionCount: ep.questionBankRef?.questionCount || ep.questions.length,
+      }));
+      const canResume = resume && resume.episodeId === selected?.id &&
+        (resume.durationSec <= 0 || resume.currentSec < resume.durationSec);
+      const resumeSec = canResume ? resume.currentSec : 0;
+      res.json({ course: { ...course, episodes }, episode: selected && publicEpisode(entry.source, selected), resumeSec });
+      return;
     }
+    course.episodes = course.episodes.map(ep => publicEpisode(entry.source, ep));
     res.json({ course });
+  });
+  router.get('/courses/:courseId/episodes/:episodeId', (req, res) => {
+    const entry = findEpisode(store.data, req.params.courseId, req.params.episodeId);
+    if (entry.course.published === false) throw new ApiError(404, '课程暂未上架或已隐藏');
+    res.json({ episode: publicEpisode(entry.source, entry.episode) });
   });
 
   // 公开真题资料区接口（免登录可浏览、检索与直跳转存）
@@ -255,7 +331,7 @@ export function courseRoutes(
     const q = queryText(req.query.q);
     const page = Number(req.query.page) || 1;
     const pageSize = Number(req.query.pageSize) || 40;
-    const result = queryPaperFiles(store.data, { examType, region, year, q, page, pageSize });
+    const result = queryPaperFiles(store.library, { examType, region, year, q, page, pageSize });
     result.items = result.items.map(item =>
       (item.provider === 'baidu' || item.provider === 'quark') && item.folderPath
         ? {
@@ -276,7 +352,7 @@ export function courseRoutes(
     const q = queryText(req.query.q);
     const page = Number(req.query.page) || 1;
     const pageSize = Number(req.query.pageSize) || 40;
-    const result = queryHandoutLibrary(store.data, { institution, examCategory, subject, courseId, q, page, pageSize });
+    const result = queryHandoutLibrary(store.library, { institution, examCategory, subject, courseId, q, page, pageSize });
     const sourceByCourse = new Map(store.data.catalog.map(c => [c.course.id, c.source.id]));
     const paperIds = new Set((store.data.papers ?? []).map(p => p.id));
     result.items = result.items.map(item => {
@@ -312,33 +388,16 @@ export function courseRoutes(
     const q = queryText(req.query.q);
     const result = locateNearbyHandouts(store.data, req.params.courseId, req.params.episodeId, q);
     if (deepLinks) {
-      const entry = findEpisode(store.data, req.params.courseId, req.params.episodeId);
-      if (entry.source.liveMode === 'live_share' && (entry.source.provider === 'baidu' || entry.source.provider === 'quark')) {
-        const dirs = new Set<string>();
-        if (result.videoDir) dirs.add(result.videoDir);
-        if (entry.source.folderPath) dirs.add(entry.source.folderPath);
-        for (const g of result.groups) {
-          for (const item of g.items) {
-            const d = folderOfFilePath(item.fullPath);
-            if (d) dirs.add(d);
-          }
-        }
-        const resolvedMap = new Map<string, string>();
-        await Promise.all(
-          [...dirs].map(async dir => {
-            resolvedMap.set(dir, await deepLinks.resolve(entry.source, dir));
-          }),
-        );
-        if (result.videoDir && resolvedMap.has(result.videoDir)) {
-          result.videoTransferUrl = resolvedMap.get(result.videoDir)!;
-        }
-        if (entry.source.folderPath && resolvedMap.has(entry.source.folderPath)) {
-          result.courseTransferUrl = resolvedMap.get(entry.source.folderPath)!;
-        }
-        for (const g of result.groups) {
-          for (const item of g.items) {
-            const d = folderOfFilePath(item.fullPath);
-            if (d && resolvedMap.has(d)) item.transferUrl = resolvedMap.get(d)!;
+      const { source } = byCourse(store.data, req.params.courseId);
+      if (source.liveMode === 'live_share' && (source.provider === 'baidu' || source.provider === 'quark')) {
+        // Resolve only the directory the learner actually opens via the existing 302 endpoint.
+        const prefix = '/api/transfers/open-folder?sourceId=' + encodeURIComponent(source.id) + '&dir=';
+        if (result.videoDir) result.videoTransferUrl = prefix + encodeURIComponent(result.videoDir);
+        if (source.folderPath) result.courseTransferUrl = prefix + encodeURIComponent(source.folderPath);
+        for (const group of result.groups) {
+          for (const item of group.items) {
+            const dir = folderOfFilePath(item.fullPath);
+            if (dir) item.transferUrl = prefix + encodeURIComponent(dir);
           }
         }
       }
@@ -348,8 +407,9 @@ export function courseRoutes(
 
   // 按需从 OpenList / 网盘云端读取已自动绑定的 .kgq.json 题库（零本地存储）
   router.get('/courses/:courseId/episodes/:episodeId/questions', async (req, res) => {
-    const { episode } = findEpisode(store.data, req.params.courseId, req.params.episodeId);
-    if (episode.questionBankRef && episode.questionBankRef.storage !== 'local') {
+    const { episode, course } = findEpisode(store.data, req.params.courseId, req.params.episodeId);
+    if (course.published === false) throw new ApiError(404, '课程已隐藏');
+    if (!episode.questions.length && episode.questionBankRef && episode.questionBankRef.storage !== 'local') {
       const cloudDoc = await loadQuestionBankFromCloud(episode.questionBankRef, cloudConfig);
       res.json({
         ok: true,
@@ -1164,12 +1224,14 @@ export function courseRoutes(
   });
   router.get('/admin/papers', (req, res) => {
     const q = queryText(req.query.q);
+    const compact = req.query.compact === 'true';
     const items = (store.data.papers ?? [])
       .filter(p => matches(q, p.title, p.institution, p.examCategory, p.subjectLabel, p.shareUrl, p.folderPath)
         || p.files.some(f => matches(q, f.name)))
       .sort((a, b) => Number(Boolean(b.pinned)) - Number(Boolean(a.pinned)) || b.updatedAt.localeCompare(a.updatedAt));
     const totalFiles = items.reduce((s, p) => s + p.fileCount, 0);
-    res.json({ items, total: items.length, totalFiles });
+    const results = compact ? items.map(p => ({ ...p, files: p.files.map(f => ({ name: f.name })) })) : items;
+    res.json({ items: results, total: items.length, totalFiles });
   });
   router.patch('/admin/papers/:paperId', async (req, res) => {
     const patch = paperControl.parse(req.body);
@@ -1250,17 +1312,24 @@ export function courseRoutes(
   });
   router.get('/admin/courses', (req, res) => {
     const q = queryText(req.query.q);
+    const compact = req.query.compact === 'true';
     const items = store.data.catalog
+      .filter(({ course, source }) => matches(q, course.title, course.teacher, course.examCategory, course.module, source.shareUrl))
       .map(entry => ({
         ...entry.course,
         shareSource: watcher.isSyncing(entry.source.id) ? { ...entry.source, syncStatus: 'syncing' as const } : entry.source,
-        episodes: entry.course.episodes.map(({ handoutFiles: _hf, handoutLinks, ...ep }, idx) => ({
+        episodeCount: entry.course.episodes.length,
+        episodes: compact ? [] : entry.course.episodes.map(({ handoutFiles: _hf, handoutLinks, ...ep }, idx) => ({
           ...ep,
           handoutLinks: idx === 0 ? handoutLinks : [],
         })),
-      }))
-      .filter(c => matches(q, c.title, c.teacher, c.examCategory, c.module, c.shareSource?.shareUrl));
+      }));
     res.json({ items, total: items.length });
+  });
+  router.get('/admin/courses/:courseId/calibration', (req, res) => {
+    const { course } = byCourse(store.data, req.params.courseId);
+    const episodes = course.episodes.map(({ id, code, title, questions }) => ({ id, code, title, questions }));
+    res.json({ episodes });
   });
   router.patch('/admin/courses/:courseId/control', async (req, res) => {
     const patch = courseControl.parse(req.body);

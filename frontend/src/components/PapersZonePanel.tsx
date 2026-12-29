@@ -41,7 +41,7 @@ export const PapersZonePanel: React.FC<Props> = ({ initialKeyword = '' }) => {
     return () => window.clearTimeout(t);
   }, [keyword]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (signal: AbortSignal) => {
     setLoading(true);
     try {
       const res = await api.listPaperFiles({
@@ -51,17 +51,19 @@ export const PapersZonePanel: React.FC<Props> = ({ initialKeyword = '' }) => {
         q: debouncedKw.trim() || undefined,
         page,
         pageSize: 36,
-      });
-      setData(res);
+      }, signal);
+      if (!signal.aborted) setData(res);
     } catch (e) {
-      showToast((e as Error).message);
+      if (!signal.aborted) showToast((e as Error).message);
     } finally {
-      setLoading(false);
+      if (!signal.aborted) setLoading(false);
     }
   }, [examType, region, year, debouncedKw, page, showToast]);
 
   useEffect(() => {
-    void load();
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
   }, [load]);
 
   const handleTransfer = (item: PaperFileIndexItem) => {

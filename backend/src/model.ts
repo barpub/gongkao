@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import type {
-  AnalyticsRecentEvent, BaiduM3u8Quality, CloudProvider, Course, ExamNote, ExamPaperCollection, FeedbackItem, HandoutLink, ParseTask, PlaybackMode, ShareSource, SiteAnnouncement, UserProfile, WatchHistoryItem, WrongQuestionItem,
+  AnalyticsRecentEvent, BaiduM3u8Quality, CloudProvider, Course, ExamNote, ExamPaperCollection, FeedbackItem, HandoutLink, ParseTask, PlaybackMode, ShareSource, SiteAnnouncement, StudyAnswer, UserProfile, WatchHistoryItem, WrongQuestionItem,
 } from './types.js';
 
 export interface CloudConfigRecord {
@@ -70,6 +70,7 @@ export interface StudyData {
 
 export interface Account extends StudyData {
   user: UserProfile;
+  answers?: (StudyAnswer & { questionVersion: string })[];
   passwordHash?: string;
   sessions: { hash: string; expiresAt: number }[];
 }
@@ -91,7 +92,7 @@ export class ApiError extends Error {
   }
 }
 
-export function sha256(value: string): string {
+export function sha256(value: string | Buffer): string {
   return createHash('sha256').update(value).digest('hex');
 }
 

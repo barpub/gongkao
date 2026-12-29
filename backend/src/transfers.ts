@@ -156,7 +156,7 @@ export class Transfers {
       const { course, episode, source } = entry;
       const link = episode.handoutLinks.find(item => item.provider === destination);
       if (!link) throw new ApiError(404, '尚未配置此讲义');
-      await store.update(db => {
+      await store.updateActivity('analytics', db => {
         applyAnalyticsEvent(db, {
           type: 'handout_transfer',
           courseId: course.id,

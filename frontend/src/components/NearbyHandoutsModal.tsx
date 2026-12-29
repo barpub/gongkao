@@ -62,7 +62,7 @@ export const NearbyHandoutsModal: React.FC<Props> = ({ open, courseId, episodeId
         provider: data.provider,
       });
     }
-    if (url && url.startsWith('http')) {
+    if (url && (url.startsWith('http') || url.startsWith('/api/transfers/'))) {
       window.open(url, '_blank', 'noopener,noreferrer');
     }
     showToast(extractCode ? `已打开${label}（提取码 ${extractCode} 已复制）` : `已打开${label}`);

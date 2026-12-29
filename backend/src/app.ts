@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { gzipSync } from 'node:zlib';
+import compression from 'compression';
 import express, { type ErrorRequestHandler } from 'express';
 import { z } from 'zod';
 import { createAdapters } from './adapters/index.js';
@@ -11,6 +11,7 @@ import { RuntimeCloudConfig } from './cloud-config.js';
 import { initialDatabase } from './content/seed.js';
 import { courseRoutes } from './courses.js';
 import { DeepLinkResolver } from './deep-link.js';
+import { clientDownloads } from './downloads.js';
 import { EmbeddedOpenlist } from './embedded-openlist.js';
 import { ApiError } from './model.js';
 import { noteRoutes } from './notes.js';
@@ -59,6 +60,7 @@ export async function createApp(options: Options = {}) {
   const watcher = new ShareLinkWatcher(store, adapters, hub, smartImporter, env);
   const deepLinks = new DeepLinkResolver(cloudConfig);
   const traffic = new TrafficTracker(store);
+  const downloads = clientDownloads(env.CLIENT_DOWNLOAD_DIR ? resolve(env.CLIENT_DOWNLOAD_DIR) : undefined);
   const transfers = new Transfers(adapters, env, deepLinks);
   const stream = new StreamProxy(store, adapters, env, cloudConfig, deepLinks);
   const app = express();
@@ -68,35 +70,13 @@ export async function createApp(options: Options = {}) {
   app.disable('x-powered-by');
   app.disable('etag');
   app.use(traffic.middleware());
-  app.use('/api', (req, res, next) => {
+  app.use(compression({
+    level: 3,
+    filter: (req, res) => !req.originalUrl.startsWith('/api/events/stream') && !req.originalUrl.startsWith('/api/stream/') &&
+      compression.filter(req, res),
+  }));
+  app.use('/api', (_req, res, next) => {
     res.set({ 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' });
-    const ae = String(req.headers['accept-encoding'] || '');
-    if (
-      ae.includes('gzip') &&
-      req.path !== '/events/stream' &&
-      !req.path.startsWith('/stream/')
-    ) {
-      const origSend = res.send.bind(res);
-      res.send = ((body?: unknown) => {
-        if (
-          !res.headersSent &&
-          !res.getHeader('Content-Encoding') &&
-          (typeof body === 'string' || Buffer.isBuffer(body))
-        ) {
-          const ct = String(res.getHeader('Content-Type') || '');
-          const compressible = !ct || /json|text|javascript|svg|xml/i.test(ct);
-          const raw = typeof body === 'string' ? Buffer.from(body, 'utf8') : body;
-          if (compressible && raw.length >= 1024) {
-            const gz = gzipSync(raw, { level: 5 });
-            res.setHeader('Content-Encoding', 'gzip');
-            res.setHeader('Vary', 'Accept-Encoding');
-            res.setHeader('Content-Length', String(gz.length));
-            return origSend(gz);
-          }
-        }
-        return origSend(body);
-      }) as typeof res.send;
-    }
     next();
   });
   app.use(express.json({ limit: '5mb' }));
@@ -130,9 +110,10 @@ export async function createApp(options: Options = {}) {
   app.get('/api/stream/hls-seg', async (req, res) => stream.pipeHlsSegment(req, res));
   app.use('/api',
     authRoutes(store, env),
-    analyticsRoutes(store, hub, traffic),
+    downloads.router,
+    analyticsRoutes(store, hub, traffic, downloads.list),
     courseRoutes(store, watcher, hub, env, cloudConfig, adapters, stream, embeddedOpenlist, smartImporter, deepLinks, traffic),
-    studyRoutes(store),
+    studyRoutes(store, cloudConfig),
     noteRoutes(store, transfers),
     transfers.routes(store),
   );

@@ -4,7 +4,8 @@ import http, { type IncomingMessage } from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { pipeline } from 'node:stream/promises';
-import { gzipSync } from 'node:zlib';
+import { promisify } from 'node:util';
+import { gzip } from 'node:zlib';
 import ipaddr from 'ipaddr.js';
 import type { Request, Response } from 'express';
 import type { Adapters } from './adapters/index.js';
@@ -42,10 +43,11 @@ const segTokenTtlMs = 6 * 3600_000; // 6 hours so 3h+ lectures never expire mid-
 const maxConcurrentStreamsPerIp = 6;
 const streamRateWindowMs = 60_000;
 const maxStreamRequestsPerMin = 1800;
-const segCacheMaxBytes = 24 * 1024 * 1024; // 24 MB RAM LRU across active HLS streams (zero disk)
+const gzipAsync = promisify(gzip);
+const segCacheMaxBytes = 12 * 1024 * 1024;
 const segCacheTtlMs = 120_000;
-const segPrefetchAhead = 8;
-const segMaxPrefetchConcurrent = 6;
+const segPrefetchAhead = 2;
+const segMaxPrefetchConcurrent = 2;
 const segMaxSingleBytes = 6 * 1024 * 1024;
 const dnsCacheTtlMs = 60_000;
 const goodIpTtlMs = 5 * 60_000;
@@ -618,7 +620,7 @@ export class StreamProxy {
     let shareDeepUrl = buildProviderDeepLink(source, file) || source.shareUrl;
     if (!demo && this.deepLinks && videoDir && (source.provider === 'quark' || source.provider === 'baidu')) {
       const openFallback = `/api/transfers/open-folder?sourceId=${encodeURIComponent(source.id)}&dir=${encodeURIComponent(videoDir)}`;
-      const fastResolved = await this.deepLinks.resolve(source, videoDir, file, 1_500);
+      const fastResolved = req?.query.deferLinks === '1' ? openFallback : await this.deepLinks.resolve(source, videoDir, file, 1_500);
       // If cold cache timed out before 1.5s, point "转存本集视频" to 302 open-folder so it still lands in the exact subfolder!
       const isUnresolvedQuark = source.provider === 'quark' && !fastResolved.includes('#/list/share/');
       const isUnresolvedBaidu =
@@ -628,7 +630,7 @@ export class StreamProxy {
       shareDeepUrl = isUnresolvedQuark || isUnresolvedBaidu ? openFallback : fastResolved;
     }
     const handoutDir = episode.handoutFiles?.[0]?.folderPath;
-    if (!demo && this.deepLinks && handoutDir && handoutDir !== videoDir) {
+    if (!demo && req?.query.deferLinks !== '1' && this.deepLinks && handoutDir && handoutDir !== videoDir) {
       void this.deepLinks.resolve(source, handoutDir);
     }
     const preferredMode = course.playbackMode ?? this.cloudConfig?.defaultPlaybackMode;
@@ -658,7 +660,7 @@ export class StreamProxy {
       // 2a. Baidu & Quark official M3U8 playlist (low-bitrate HLS + adaptive quality switching, zero local disk).
       if (canM3u8) {
         try {
-          await this.fetchM3u8(entry, file);
+          await this.fetchM3u8(entry, file, parseRequestedQuality(req?.query.quality));
           return {
             mode: 'hls_m3u8',
             streamUrl: hlsPath,
@@ -906,7 +908,7 @@ export class StreamProxy {
     const raw = Buffer.from(body, 'utf8');
     const acceptGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
     if (acceptGzip && raw.length >= 1024) {
-      const gz = gzipSync(raw, { level: 5 });
+      const gz = await gzipAsync(raw, { level: 3 });
       res
         .status(200)
         .set({
@@ -936,7 +938,7 @@ export class StreamProxy {
     if (!token) throw deny();
     const { url, referer, playlistKey, index, provider } = this.verifySegment(token);
 
-    // Kick off parallel lookahead prefetch for the next 8 segments over keep-alive sockets!
+    // Keep lookahead bounded across viewers.
     this.schedulePrefetch(playlistKey, index);
 
     // Fast path: serve from RAM prefetch buffer (or deduplicated in-flight prefetch) when no byte range requested.

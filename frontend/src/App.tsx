@@ -1,15 +1,15 @@
-import React from 'react';
+import React, { lazy, Suspense } from 'react';
 import { BrowserRouter, Navigate, Route, Routes } from 'react-router-dom';
 import { AppProvider } from './context/AppContext';
 import { Navbar } from './components/Navbar';
 import { SiteAnnouncementBar } from './components/SiteAnnouncementBar';
 import { LoginModal } from './components/LoginModal';
 import { HomePage } from './pages/HomePage';
-import { PapersPage } from './pages/PapersPage';
-import { PlayerPage } from './pages/PlayerPage';
-import { ProfilePage } from './pages/ProfilePage';
-import { WrongbookPage } from './pages/WrongbookPage';
-import { AdminPage } from './pages/AdminPage';
+const PapersPage = lazy(() => import('./pages/PapersPage').then(module => ({ default: module.PapersPage })));
+const PlayerPage = lazy(() => import('./pages/PlayerPage').then(module => ({ default: module.PlayerPage })));
+const ProfilePage = lazy(() => import('./pages/ProfilePage').then(module => ({ default: module.ProfilePage })));
+const WrongbookPage = lazy(() => import('./pages/WrongbookPage').then(module => ({ default: module.WrongbookPage })));
+const AdminPage = lazy(() => import('./pages/AdminPage').then(module => ({ default: module.AdminPage })));
 
 export const App: React.FC = () => {
   return (
@@ -19,15 +19,17 @@ export const App: React.FC = () => {
           <Navbar />
           <SiteAnnouncementBar />
           <div className="flex-1">
-            <Routes>
-              <Route path="/" element={<HomePage />} />
-              <Route path="/watch/:courseId" element={<PlayerPage />} />
-              <Route path="/papers" element={<PapersPage />} />
-              <Route path="/profile" element={<ProfilePage />} />
-              <Route path="/wrongbook" element={<WrongbookPage />} />
-              <Route path="/admin" element={<AdminPage />} />
-              <Route path="*" element={<Navigate to="/" replace />} />
-            </Routes>
+            <Suspense fallback={<div role="status" className="p-8 text-center text-sm text-[#61666D]">加载中…</div>}>
+              <Routes>
+                <Route path="/" element={<HomePage />} />
+                <Route path="/watch/:courseId" element={<PlayerPage />} />
+                <Route path="/papers" element={<PapersPage />} />
+                <Route path="/profile" element={<ProfilePage />} />
+                <Route path="/wrongbook" element={<WrongbookPage />} />
+                <Route path="/admin" element={<AdminPage />} />
+                <Route path="*" element={<Navigate to="/" replace />} />
+              </Routes>
+            </Suspense>
           </div>
           <LoginModal />
         </div>

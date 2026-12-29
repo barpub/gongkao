@@ -108,7 +108,7 @@ export function noteRoutes(store: JsonStore, transfer: Transfers) {
   });
   router.post('/notes', async (req, res) => {
     const input = create.parse(req.body);
-    const item = await store.update(db => {
+    const item = await store.updateActivity('accounts', db => {
       const owner = account(req, db);
       const note = createNote(db, input);
       owner.notes.unshift(note);
@@ -118,7 +118,7 @@ export function noteRoutes(store: JsonStore, transfer: Transfers) {
   });
   router.patch('/notes/:id', async (req, res) => {
     const patch = update.parse(req.body);
-    const item = await store.update(db => {
+    const item = await store.updateActivity('accounts', db => {
       const owner = account(req, db);
       const old = byId(owner.notes, req.params.id, '笔记');
       const note = { ...old, ...patch, updatedAt: new Date().toISOString() };
@@ -140,7 +140,7 @@ export function noteRoutes(store: JsonStore, transfer: Transfers) {
   });
   router.post('/notes/import', async (req, res) => {
     const input = bundle.parse(req.body);
-    const items = await store.update(db => {
+    const items = await store.updateActivity('accounts', db => {
       const owner = account(req, db);
       const ids = new Map(owner.notes.map(n => [n.id, n]));
       const restored: ExamNote[] = [];
@@ -164,7 +164,7 @@ export function noteRoutes(store: JsonStore, transfer: Transfers) {
     const payload = exportBundle(account(req, store.data).notes, filter);
     const fileName = 'kaogong_notes.kgnotes.json';
     const transferUrl = await transfer.notes(req, filter.provider, fileName, payload);
-    await store.update(db => {
+    await store.updateActivity('analytics', db => {
       applyAnalyticsEvent(db, {
         type: 'note_transfer',
         courseId: filter.courseId || 'all-notes',
