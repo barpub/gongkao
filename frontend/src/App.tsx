@@ -5,6 +5,7 @@ import { Navbar } from './components/Navbar';
 import { SiteAnnouncementBar } from './components/SiteAnnouncementBar';
 import { LoginModal } from './components/LoginModal';
 import { HomePage } from './pages/HomePage';
+const DownloadsPage = lazy(() => import('./pages/DownloadsPage').then(module => ({ default: module.DownloadsPage })));
 const PapersPage = lazy(() => import('./pages/PapersPage').then(module => ({ default: module.PapersPage })));
 const PlayerPage = lazy(() => import('./pages/PlayerPage').then(module => ({ default: module.PlayerPage })));
 const ProfilePage = lazy(() => import('./pages/ProfilePage').then(module => ({ default: module.ProfilePage })));
@@ -23,6 +24,7 @@ export const App: React.FC = () => {
               <Routes>
                 <Route path="/" element={<HomePage />} />
                 <Route path="/watch/:courseId" element={<PlayerPage />} />
+                <Route path="/downloads" element={<DownloadsPage />} />
                 <Route path="/papers" element={<PapersPage />} />
                 <Route path="/profile" element={<ProfilePage />} />
                 <Route path="/wrongbook" element={<WrongbookPage />} />

@@ -44,8 +44,8 @@ export const Navbar: React.FC = () => {
             >
               首页
             </Link>
-            <Link to="/watch/c1" className={navItemClass(location.pathname.startsWith('/watch'))}>
-              播放页
+            <Link to="/downloads" className={navItemClass(location.pathname === '/downloads')}>
+              下载页
             </Link>
             <Link
               to="/?tab=真题区"
@@ -130,8 +130,8 @@ export const Navbar: React.FC = () => {
         <Link to="/" className={location.pathname === '/' ? 'text-[#FB7299] font-semibold' : 'text-[#61666D]'}>
           首页
         </Link>
-        <Link to="/watch/c1" className={location.pathname.startsWith('/watch') ? 'text-[#FB7299] font-semibold' : 'text-[#61666D]'}>
-          播放页
+        <Link to="/downloads" className={location.pathname === '/downloads' ? 'text-[#FB7299] font-semibold' : 'text-[#61666D]'}>
+          下载页
         </Link>
         <Link to="/?tab=真题区" className={location.pathname === '/papers' || decodeURIComponent(location.search).includes('tab=真题区') ? 'text-[#FB7299] font-semibold' : 'text-[#61666D]'}>
           真题区
