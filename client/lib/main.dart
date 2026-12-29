@@ -1,10 +1,5 @@
-import 'dart:async';
-import 'dart:io';
-
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
-import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api.dart';
 import 'home.dart';
@@ -15,21 +10,34 @@ import 'player.dart';
 import 'records.dart';
 import 'widgets.dart';
 
-void main(List<String> arguments) {
+void main() {
   WidgetsFlutterBinding.ensureInitialized();
   PaintingBinding.instance.imageCache
     ..maximumSize = 60
     ..maximumSizeBytes = 12 * 1024 * 1024;
-  final link = arguments.isEmpty ? null : Uri.tryParse(arguments.first);
-  final site = link?.scheme == 'kaogong' && link?.host == 'connect'
-      ? link?.queryParameters['origin']
-      : null;
-  runApp(KaogongApp(incomingSite: site));
+  runApp(const KaogongApp());
 }
 
-class KaogongApp extends StatelessWidget {
-  const KaogongApp({super.key, this.incomingSite});
-  final String? incomingSite;
+class KaogongApp extends StatefulWidget {
+  const KaogongApp({super.key});
+
+  @override
+  State<KaogongApp> createState() => _KaogongAppState();
+}
+
+class _KaogongAppState extends State<KaogongApp> {
+  static const site = String.fromEnvironment(
+    'KAOGONG_SITE',
+    defaultValue: 'https://gongkao.tangarcin.com',
+  );
+  final api = SiteApi(Uri.parse(site));
+  late final Future<void> session = api.restore();
+
+  @override
+  void dispose() {
+    api.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) => MaterialApp(
@@ -92,213 +100,21 @@ class KaogongApp extends StatelessWidget {
         ),
       ),
     ),
-    home: SiteRoot(incomingSite: incomingSite),
+    home: FutureBuilder<void>(
+      future: session,
+      builder: (context, state) {
+        if (state.connectionState == ConnectionState.done) {
+          return StudyHome(api: api);
+        }
+        return const Scaffold(body: Center(child: CircularProgressIndicator()));
+      },
+    ),
   );
 }
 
-class SiteRoot extends StatefulWidget {
-  const SiteRoot({super.key, this.incomingSite});
-  final String? incomingSite;
-  @override
-  State<SiteRoot> createState() => _SiteRootState();
-}
-
-class _SiteRootState extends State<SiteRoot> {
-  static const siteChannel = MethodChannel('kaogong/site');
-  final address = TextEditingController();
-  SiteApi? api;
-  bool loading = true, editing = true;
-  String? error;
-  int attempt = 0;
-
-  @override
-  void initState() {
-    super.initState();
-    siteChannel.setMethodCallHandler((call) async {
-      if (call.method == 'connect' && call.arguments is String && mounted) {
-        final incoming = call.arguments as String;
-        if (incoming != api?.origin.origin) editSite(incoming);
-      }
-    });
-    discover();
-  }
-
-  Future<void> discover() async {
-    const configured = String.fromEnvironment('KAOGONG_SITE');
-    String? incoming = widget.incomingSite;
-    var saved = configured;
-    try {
-      if (Platform.isAndroid) {
-        incoming =
-            await siteChannel.invokeMethod<String>('initialSite') ?? incoming;
-      }
-      saved = await SharedPreferencesAsync().getString('origin') ?? configured;
-    } catch (_) {
-      // Site entry remains usable even when the platform settings service is unavailable.
-    }
-    if (!mounted || attempt != 0) return;
-    address.text = incoming ?? saved;
-    if (saved.isNotEmpty && address.text == saved) {
-      await connect();
-    } else {
-      setState(() => loading = false);
-    }
-  }
-
-  void editSite(String value) {
-    Navigator.of(context).popUntil((route) => route.isFirst);
-    attempt++;
-    address.text = value;
-    setState(() {
-      editing = true;
-      loading = false;
-      error = null;
-    });
-  }
-
-  Future<void> connect() async {
-    final currentAttempt = ++attempt;
-    FocusScope.of(context).unfocus();
-    setState(() {
-      loading = true;
-      error = null;
-    });
-    SiteApi? next;
-    try {
-      final origin = siteOrigin(address.text);
-      next = SiteApi(origin);
-      await next.verify();
-      await next.restore();
-      if (!mounted || currentAttempt != attempt) return;
-      await SharedPreferencesAsync().setString('origin', origin.origin);
-      if (!mounted || currentAttempt != attempt) return;
-      final old = api;
-      setState(() {
-        api = next;
-        editing = false;
-      });
-      old?.dispose();
-    } catch (failure) {
-      if (mounted && currentAttempt == attempt) {
-        setState(() => error = failure.toString());
-      }
-    } finally {
-      if (next != api) next?.dispose();
-      if (mounted && currentAttempt == attempt) setState(() => loading = false);
-    }
-  }
-
-  @override
-  void dispose() {
-    siteChannel.setMethodCallHandler(null);
-    api?.dispose();
-    address.dispose();
-    super.dispose();
-  }
-
-  @override
-  Widget build(BuildContext context) {
-    final connected = api;
-    if (!editing && connected != null) {
-      return StudyHome(
-        key: ObjectKey(connected),
-        api: connected,
-        switchSite: () => editSite(connected.origin.origin),
-      );
-    }
-    return Scaffold(
-      body: SafeArea(
-        child: Center(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.all(20),
-            child: ConstrainedBox(
-              constraints: const BoxConstraints(maxWidth: 446),
-              child: Card(
-                child: Padding(
-                  padding: const EdgeInsets.all(24),
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      const Align(
-                        alignment: Alignment.centerLeft,
-                        child: Brand(size: 58),
-                      ),
-                      const SizedBox(height: 22),
-                      const Text(
-                        '连接公考智学站',
-                        style: TextStyle(
-                          fontSize: 24,
-                          color: ink,
-                          fontWeight: FontWeight.w800,
-                        ),
-                      ),
-                      const SizedBox(height: 8),
-                      const Text(
-                        '粘贴网站公告中的地址，登录网站账号即可继续学习。',
-                        style: TextStyle(height: 1.6, color: muted),
-                      ),
-                      const SizedBox(height: 24),
-                      TextField(
-                        controller: address,
-                        enabled: !loading,
-                        autocorrect: false,
-                        keyboardType: TextInputType.url,
-                        textInputAction: TextInputAction.go,
-                        onSubmitted: (_) => connect(),
-                        decoration: InputDecoration(
-                          labelText: '网站地址',
-                          prefixIcon: const Icon(Icons.language),
-                          suffixIcon: IconButton(
-                            tooltip: '粘贴地址',
-                            icon: const Icon(Icons.content_paste_rounded),
-                            onPressed: () async {
-                              final data = await Clipboard.getData(
-                                Clipboard.kTextPlain,
-                              );
-                              if (mounted && data?.text != null) {
-                                address.text = data!.text!.trim();
-                              }
-                            },
-                          ),
-                        ),
-                      ),
-                      if (error != null)
-                        Padding(
-                          padding: const EdgeInsets.only(top: 12),
-                          child: Text(
-                            error!,
-                            style: const TextStyle(color: Colors.red),
-                          ),
-                        ),
-                      const SizedBox(height: 18),
-                      FilledButton(
-                        onPressed: loading ? null : connect,
-                        child: Text(loading ? '正在连接…' : '连接网站'),
-                      ),
-                      if (connected != null)
-                        TextButton(
-                          onPressed: loading
-                              ? null
-                              : () => setState(() => editing = false),
-                          child: const Text('返回原站点'),
-                        ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-          ),
-        ),
-      ),
-    );
-  }
-}
-
 class StudyHome extends StatefulWidget {
-  const StudyHome({super.key, required this.api, required this.switchSite});
+  const StudyHome({super.key, required this.api});
   final SiteApi api;
-  final VoidCallback switchSite;
   @override
   State<StudyHome> createState() => _StudyHomeState();
 }
@@ -345,7 +161,7 @@ class _StudyHomeState extends State<StudyHome> {
           login: () => setState(() => tab = 4),
           refresh: refresh,
         ),
-        _ => _Account(api: api, switchSite: widget.switchSite),
+        _ => _Account(api: api),
       };
       return Scaffold(
         appBar: AppBar(
@@ -381,12 +197,6 @@ class _StudyHomeState extends State<StudyHome> {
                 onPressed: () => setState(() => tab = 4),
                 icon: const Icon(Icons.login),
                 label: const Text('登录'),
-              ),
-            if (tab == 4)
-              IconButton(
-                tooltip: '切换站点',
-                icon: const Icon(Icons.dns_outlined),
-                onPressed: widget.switchSite,
               ),
             const SizedBox(width: 8),
           ],
@@ -429,9 +239,8 @@ class _StudyHomeState extends State<StudyHome> {
 }
 
 class _Account extends StatelessWidget {
-  const _Account({required this.api, required this.switchSite});
+  const _Account({required this.api});
   final SiteApi api;
-  final VoidCallback switchSite;
   @override
   Widget build(BuildContext context) => SingleChildScrollView(
     padding: const EdgeInsets.all(16),
@@ -469,23 +278,11 @@ class _Account extends StatelessWidget {
               SiteLogin(api: api),
             const SizedBox(height: 16),
             Card(
-              child: Column(
-                children: [
-                  SwitchListTile(
-                    value: api.lowMemory,
-                    onChanged: api.setLowMemory,
-                    title: const Text('省内存播放'),
-                    subtitle: const Text('优先 360P，使用 6 MB 视频缓冲。下次进入课程生效。'),
-                  ),
-                  const Divider(height: 1),
-                  ListTile(
-                    leading: const Icon(Icons.language),
-                    title: const Text('当前网站'),
-                    subtitle: Text(api.origin.origin),
-                    onTap: switchSite,
-                    trailing: const Icon(Icons.chevron_right),
-                  ),
-                ],
+              child: SwitchListTile(
+                value: api.lowMemory,
+                onChanged: api.setLowMemory,
+                title: const Text('省内存播放'),
+                subtitle: const Text('优先 360P，使用 6 MB 视频缓冲。下次进入课程生效。'),
               ),
             ),
           ],

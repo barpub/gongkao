@@ -17,21 +17,6 @@ class SiteError implements Exception {
   String toString() => message;
 }
 
-Uri siteOrigin(String value) {
-  final raw = value.trim();
-  final uri = Uri.tryParse(raw.contains('://') ? raw : 'https://$raw');
-  if (uri == null ||
-      !['https', 'http'].contains(uri.scheme) ||
-      uri.host.isEmpty ||
-      uri.userInfo.isNotEmpty ||
-      uri.host.contains('%') ||
-      uri.port > 65535 ||
-      uri.port == 0) {
-    throw const SiteError('请填写完整的网站地址，含域名或 IP 和端口');
-  }
-  return Uri.parse(uri.origin);
-}
-
 String apiId(String id) => Uri.encodeComponent(id);
 
 String episodePath(String courseId, String episodeId) =>
@@ -94,7 +79,7 @@ class SiteApi extends ChangeNotifier {
           .send(message)
           .then(http.Response.fromStream)
           .timeout(const Duration(seconds: 32));
-      if (_closed) throw const SiteError('站点已切换');
+      if (_closed) throw const SiteError('请求已取消');
       if (response.statusCode == 401 &&
           token != null &&
           _token == token &&
@@ -112,11 +97,11 @@ class SiteApi extends ChangeNotifier {
     } on TimeoutException {
       throw const SiteError('连接超时，请检查网络后重试');
     } on http.ClientException {
-      throw const SiteError('无法连接网站，请检查地址和网络');
+      throw const SiteError('暂时无法连接公考智学站，请检查网络后重试');
     } on HandshakeException {
       throw const SiteError('安全连接失败，请检查网站证书');
     } on FormatException {
-      throw const SiteError('站点返回的数据无法读取，请检查网站地址和版本');
+      throw const SiteError('暂时无法读取网站数据，请稍后重试');
     } on TypeError {
       throw const SiteError('网站接口版本不匹配，请更新网站或客户端');
     }
@@ -181,15 +166,12 @@ class SiteApi extends ChangeNotifier {
     );
   }
 
-  Future<void> verify() async {
-    final overview = await request('/site/overview');
-    if (overview['announcement'] == null || overview['stats'] == null) {
-      throw const SiteError('该地址没有提供公考智学站服务');
-    }
-  }
-
   Future<void> restore() async {
-    lowMemory = await SharedPreferencesAsync().getBool('lowMemory') ?? true;
+    try {
+      lowMemory = await SharedPreferencesAsync().getBool('lowMemory') ?? true;
+    } catch (_) {
+      // Keep the low-memory default if the platform settings are unavailable.
+    }
     try {
       final saved = await _storage.read(key: _sessionKey);
       if (saved == null) return;

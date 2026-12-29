@@ -1,8 +1,6 @@
 import React, { useRef, useState } from 'react';
 import {
-  Check,
   CheckCircle2,
-  Copy,
   Download,
   ExternalLink,
   Monitor,
@@ -51,20 +49,21 @@ function getPackageMeta(pkg: ClientDownload): PackageMeta {
 
 export const DownloadsPage: React.FC = () => {
   const { downloads } = useApp();
-  const addressRef = useRef<HTMLInputElement>(null);
-  const [copiedOrigin, setCopiedOrigin] = useState(false);
-  const [copiedCmd, setCopiedCmd] = useState(false);
-
-  const origin = window.location.origin;
+  const commandRef = useRef<HTMLElement>(null);
+  const [copyLabel, setCopyLabel] = useState('复制');
   const isAndroid = /Android/i.test(navigator.userAgent);
 
-  const copyText = async (value: string, onSuccess: () => void, fallbackSelect?: boolean) => {
+  const copyCommand = async () => {
+    const command = commandRef.current;
+    if (!command?.textContent) return;
     try {
-      await navigator.clipboard.writeText(value);
-      onSuccess();
+      await navigator.clipboard.writeText(command.textContent);
+      setCopyLabel('已复制');
     } catch {
-      if (fallbackSelect) addressRef.current?.select();
+      window.getSelection()?.selectAllChildren(command);
+      setCopyLabel('请手动复制');
     }
+    window.setTimeout(() => setCopyLabel('复制'), 2000);
   };
 
   return (
@@ -81,49 +80,18 @@ export const DownloadsPage: React.FC = () => {
               公考智学站客户端下载
             </h1>
             <p className="text-sm text-[#61666D] leading-relaxed">
-              支持 Android 手机/平板与 Linux 桌面端。登录同一账号后，观看进度、真题作答、错题本与考公笔记自动与网页端实时同步。
+              安装后打开客户端即可选课、听课和随堂答题。支持 Android 手机、平板和 Linux 桌面。
             </p>
           </div>
-
-          <div className="w-full md:w-80 shrink-0 rounded-xl bg-white/90 border border-[#E3E5E7] p-4 space-y-2.5">
-            <div className="text-xs font-semibold text-[#18191C]">首次打开客户端需填写本站地址</div>
-            <div className="flex items-center gap-2 rounded-lg bg-[#F6F7F8] border border-[#E3E5E7] px-3 py-2">
-              <input
-                ref={addressRef}
-                readOnly
-                aria-label="本站地址"
-                value={origin}
-                onFocus={(e) => e.currentTarget.select()}
-                className="flex-1 min-w-0 bg-transparent font-mono text-xs text-[#18191C] outline-none"
-              />
-              <button
-                type="button"
-                onClick={() =>
-                  copyText(
-                    origin,
-                    () => {
-                      setCopiedOrigin(true);
-                      window.setTimeout(() => setCopiedOrigin(false), 2000);
-                    },
-                    true,
-                  )
-                }
-                className="inline-flex items-center gap-1 text-xs font-semibold text-[#0077A8] hover:text-[#005E86] shrink-0"
-              >
-                {copiedOrigin ? <Check className="w-3.5 h-3.5 text-emerald-600" /> : <Copy className="w-3.5 h-3.5" />}
-                <span>{copiedOrigin ? '已复制' : '复制'}</span>
-              </button>
-            </div>
-            {isAndroid && (
-              <a
-                href={`kaogong://connect?origin=${encodeURIComponent(origin)}`}
-                className="flex items-center justify-center gap-1.5 w-full py-2 rounded-lg bg-[#00AEEC]/10 text-[#0077A8] hover:bg-[#00AEEC]/15 text-xs font-semibold transition-colors"
-              >
-                <ExternalLink className="w-3.5 h-3.5" />
-                <span>已安装，直接唤起客户端连接本站</span>
-              </a>
-            )}
-          </div>
+          {isAndroid && (
+            <a
+              href="kaogong://connect"
+              className="inline-flex items-center justify-center gap-1.5 shrink-0 px-4 py-2.5 rounded-lg bg-[#00AEEC]/10 text-[#0077A8] hover:bg-[#00AEEC]/15 text-sm font-semibold transition-colors"
+            >
+              <ExternalLink className="w-4 h-4" />
+              <span>已安装，打开客户端</span>
+            </a>
+          )}
         </div>
       </section>
 
@@ -176,18 +144,13 @@ export const DownloadsPage: React.FC = () => {
                     {meta.installCmd && (
                       <div className="rounded-lg bg-[#F6F7F8] border border-[#E3E5E7] px-2.5 py-2 flex items-center gap-2">
                         <Terminal className="w-3.5 h-3.5 text-[#61666D] shrink-0" />
-                        <code className="text-[11px] text-[#18191C] truncate flex-1">{meta.installCmd}</code>
+                        <code ref={commandRef} className="text-[11px] text-[#18191C] break-all flex-1">{meta.installCmd}</code>
                         <button
                           type="button"
-                          onClick={() =>
-                            copyText(meta.installCmd!, () => {
-                              setCopiedCmd(true);
-                              window.setTimeout(() => setCopiedCmd(false), 2000);
-                            })
-                          }
+                          onClick={copyCommand}
                           className="text-[11px] font-semibold text-[#0077A8] hover:underline shrink-0"
                         >
-                          {copiedCmd ? '已复制' : '复制'}
+                          {copyLabel}
                         </button>
                       </div>
                     )}
@@ -217,27 +180,20 @@ export const DownloadsPage: React.FC = () => {
 
       {/* Quick Start Steps */}
       <section className="rounded-2xl bg-white border border-[#E3E5E7] p-5 sm:p-6">
-        <h2 className="text-sm font-bold text-[#18191C] mb-4">三步完成安装与同步</h2>
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 text-xs text-[#61666D]">
+        <h2 className="text-sm font-bold text-[#18191C] mb-4">两步完成安装与同步</h2>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs text-[#61666D]">
           <div className="flex items-start gap-2.5">
             <CheckCircle2 className="w-4 h-4 text-[#FB7299] shrink-0 mt-0.5" />
             <div>
               <strong className="block text-[#18191C] mb-0.5">1. 下载并安装客户端</strong>
-              安卓手机请直接安装 APK（若系统提示未知来源，请允许安装）；Linux 用户使用 `apt install` 安装 DEB 包。
-            </div>
-          </div>
-          <div className="flex items-start gap-2.5">
-            <CheckCircle2 className="w-4 h-4 text-[#00AEEC] shrink-0 mt-0.5" />
-            <div>
-              <strong className="block text-[#18191C] mb-0.5">2. 填入本站地址</strong>
-              首次启动时粘贴上方本站地址 <code className="text-[#18191C]">{origin}</code> 完成连接。
+              Android 手机和平板打开下载的 APK 安装。Linux 用户在下载目录运行上方安装命令。
             </div>
           </div>
           <div className="flex items-start gap-2.5">
             <CheckCircle2 className="w-4 h-4 text-emerald-500 shrink-0 mt-0.5" />
             <div>
-              <strong className="block text-[#18191C] mb-0.5">3. 登录账号自动同步</strong>
-              使用与网页端相同的账号登录，听课记录、题目作答、错题本与考公笔记自动保持一致。
+              <strong className="block text-[#18191C] mb-0.5">2. 登录账号自动同步</strong>
+              在「我的」登录网页端账号，即可同步听课记录、题目作答、错题本和考公笔记。
             </div>
           </div>
         </div>

@@ -69,4 +69,5 @@ systemctl restart kaogong     # 修改 backend/.env 后重启生效
 2. **防火墙放行**：云服务器安全组放行 `3001` 端口（或配置 Nginx 反代后仅放行 `80/443`）。`5244`（内嵌 OpenList）默认仅本机可访问，由后台自动调用，无需对公网开放。
 3. **配置 HTTPS 域名（推荐）**：参考 [deploy/nginx.conf.example](deploy/nginx.conf.example)，配置好域名后建议在环境变量中填写 `PUBLIC_BASE_URL=https://你的域名`。
 4. **开启平台内直接播放**：登录 `/admin` → 切到 **「③ 网盘播放引擎」** → 一键挂载百度网盘 OAuth `refresh_token`（长期自动续期）或填写 `BAIDU_COOKIE`，实时生效无需重启。
-5. **数据备份**：保留 `backend/data/store.json` 和其活动快照 `backend/data/store.json.activity.json` 的同一版本，并备份 `openlist/data/`。重建 Android 应用时必须备份并继续使用首次发行的 `client/android/app/kaogong-release.jks` 和 `client/android/key.properties`。把 Android ARM64/ARMv7 APK 和 Linux x64 DEB 放入 `downloads/` 后，公告会自动显示安装入口。第一次打开客户端会显示需要连接的网站地址。
+5. **数据备份**：保留 `backend/data/store.json` 和其活动快照 `backend/data/store.json.activity.json` 的同一版本，并备份 `openlist/data/`。重建 Android 应用时必须备份并继续使用首次发行的 `client/android/app/kaogong-release.jks` 和 `client/android/key.properties`。
+6. **发布客户端**：把 Android ARM64/ARMv7 APK 和 Linux x64 DEB 放入 `downloads/` 后，公告会自动显示安装入口。客户端启动时自动连接 `https://gongkao.tangarcin.com` 并进入课程首页。
