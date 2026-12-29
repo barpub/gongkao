@@ -11,12 +11,19 @@ import {
   ExternalLink,
   FileText,
   FolderSearch,
+  Loader2,
+  Maximize,
   MessageSquareWarning,
+  Minimize,
+  Minimize2,
   Pause,
   Play,
+  RectangleHorizontal,
   RefreshCw,
   Trash2,
   Video,
+  Volume2,
+  VolumeX,
   X,
 } from 'lucide-react';
 import { api, formatTime } from '../services/api';
@@ -124,11 +131,14 @@ export const PlayerPage: React.FC = () => {
   const [activeEpisode, setActiveEpisode] = useState<Episode>();
   const loadRequest = useRef<AbortController | null>(null);
   const [streamInfo, setStreamInfo] = useState<StreamInfo | null>(null);
+  const [isStreamResolving, setIsStreamResolving] = useState(true);
+  const [isMediaReady, setIsMediaReady] = useState(false);
   const [streamError, setStreamError] = useState<string | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   // Playback state
+  const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playlistScrollRef = useRef<HTMLDivElement | null>(null);
   const initialEpRef = useRef<string | null>(searchParams.get('ep'));
@@ -140,8 +150,11 @@ export const PlayerPage: React.FC = () => {
   latestTimeRef.current = currentTime;
   const [mediaDuration, setMediaDuration] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+  const [autoMutedNotice, setAutoMutedNotice] = useState(false);
+  const [isTheaterMode, setIsTheaterMode] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [speed, setSpeed] = useState(1.25);
-  const [subtitleOn, setSubtitleOn] = useState(true);
   const [autoPauseOnQuestion, setAutoPauseOnQuestion] = useState(false);
   const [autoPauseBanner, setAutoPauseBanner] = useState(false);
   const [autoNext, setAutoNext] = useState(true);
@@ -201,6 +214,8 @@ export const PlayerPage: React.FC = () => {
     pendingSeekRef.current = t;
     setCurrentTime(t);
     setMediaDuration(0);
+    setIsMediaReady(false);
+    setIsStreamResolving(true);
     setIsPlaying(false);
     setHandoutIntroVisible(t === 0);
     setVisibleEpLimit(24);
@@ -308,12 +323,18 @@ export const PlayerPage: React.FC = () => {
     const controller = new AbortController();
     streamRequest.current = controller;
     setStreamError(null);
+    setIsStreamResolving(true);
+    setIsMediaReady(false);
     try {
       const info = await api.getEpisodeStreamInfo(cid, eid, requestedQuality.current, controller.signal);
-      if (!controller.signal.aborted) setStreamInfo(info);
+      if (!controller.signal.aborted) {
+        setStreamInfo(info);
+        setIsStreamResolving(false);
+      }
     } catch (e) {
       if (controller.signal.aborted) return;
       setStreamInfo(null);
+      setIsStreamResolving(false);
       setStreamError((e as Error).message || '视频流解析失败');
     }
   }, []);
@@ -321,7 +342,11 @@ export const PlayerPage: React.FC = () => {
   useEffect(() => {
     if (!course || !activeEpisode) return;
     streamRetryRef.current = 0;
+    wantPlayRef.current = true;
     setMediaDuration(0);
+    setIsMediaReady(false);
+    setIsPlaying(false);
+    setAutoMutedNotice(false);
     void fetchStreamInfo(course.id, activeEpisode.id);
     return () => streamRequest.current?.abort();
   }, [course?.id, activeEpisode?.id, course?.shareSource?.fingerprint, fetchStreamInfo]);
@@ -456,6 +481,7 @@ export const PlayerPage: React.FC = () => {
   }, [isShenlun, rightTab]);
 
   // 演示画布模式 / 网页转链直达模式 / 真实流式 <video> & HLS M3U8 模式
+  const isDemoCanvasMode = Boolean(streamInfo && streamInfo.mode === 'demo_canvas');
   const isShareRedirectMode = Boolean(streamInfo && streamInfo.mode === 'share_redirect');
   const isHlsMode = Boolean(streamInfo && streamInfo.mode === 'hls_m3u8' && streamInfo.streamUrl);
   const useRealVideo = Boolean(
@@ -463,14 +489,114 @@ export const PlayerPage: React.FC = () => {
       (streamInfo.mode === 'hls_m3u8' || streamInfo.mode === 'proxy_stream' || streamInfo.mode === 'direct_url') &&
       streamInfo.streamUrl
   );
+  const isVideoLoading =
+    !streamError && !isShareRedirectMode && !isDemoCanvasMode && (isStreamResolving || !streamInfo || !isMediaReady);
   const hlsRef = useRef<HlsPlayer | null>(null);
   const [Hls, setHls] = useState<typeof HlsPlayer | null>(null);
-  const wantPlayRef = useRef(false);
+  const wantPlayRef = useRef(true);
   const [effectiveVideoSrc, setEffectiveVideoSrc] = useState<string>('');
   const [isBuffering, setIsBuffering] = useState(false);
   const [nativeResLabel, setNativeResLabel] = useState<string | null>(null);
   const hdMp4RetryRef = useRef(0);
   const trackedPlayEpRef = useRef<string | null>(null);
+  const speedRef = useRef(speed);
+  speedRef.current = speed;
+
+  const attemptAutoPlay = useCallback((video: HTMLVideoElement | null) => {
+    if (!video || !wantPlayRef.current || !video.paused) return;
+    video.playbackRate = speedRef.current;
+    video
+      .play()
+      .then(() => {
+        setIsPlaying(true);
+        setIsBuffering(false);
+        setAutoMutedNotice(false);
+      })
+      .catch((err: unknown) => {
+        // 浏览器自动播放策略拦截有声播放时，自动切换静音起播并提供一键开启声音提示
+        if ((err as { name?: string })?.name === 'NotAllowedError' && !video.muted) {
+          video.muted = true;
+          setIsMuted(true);
+          video
+            .play()
+            .then(() => {
+              setIsPlaying(true);
+              setIsBuffering(false);
+              setAutoMutedNotice(true);
+            })
+            .catch(() => {
+              setIsPlaying(false);
+              setIsBuffering(false);
+            });
+          return;
+        }
+        if (video.readyState >= 3) {
+          setIsPlaying(false);
+          setIsBuffering(false);
+        }
+      });
+  }, []);
+
+  const toggleMute = useCallback(() => {
+    const v = videoRef.current;
+    if (!v) return;
+    v.muted = !v.muted;
+    setIsMuted(v.muted);
+    if (!v.muted) setAutoMutedNotice(false);
+  }, []);
+
+  const toggleFullscreen = useCallback(async () => {
+    const container = playerContainerRef.current;
+    const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
+    if (!container) return;
+    const doc = document as Document & {
+      webkitFullscreenElement?: Element | null;
+      webkitExitFullscreen?: () => Promise<void> | void;
+    };
+    const activeEl = document.fullscreenElement || doc.webkitFullscreenElement;
+    try {
+      if (activeEl) {
+        if (document.exitFullscreen) await document.exitFullscreen();
+        else await doc.webkitExitFullscreen?.();
+      } else {
+        const el = container as HTMLDivElement & { webkitRequestFullscreen?: () => Promise<void> | void };
+        if (el.requestFullscreen) await el.requestFullscreen();
+        else if (el.webkitRequestFullscreen) await el.webkitRequestFullscreen();
+        else if (video?.webkitEnterFullscreen) video.webkitEnterFullscreen();
+      }
+    } catch {
+      // 兜底切换到网页宽屏放大
+      setIsTheaterMode((v) => !v);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      const doc = document as Document & { webkitFullscreenElement?: Element | null };
+      setIsFullscreen(Boolean(document.fullscreenElement || doc.webkitFullscreenElement));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    document.addEventListener('webkitfullscreenchange', onFsChange);
+    return () => {
+      document.removeEventListener('fullscreenchange', onFsChange);
+      document.removeEventListener('webkitfullscreenchange', onFsChange);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) {
+        return;
+      }
+      if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        void toggleFullscreen();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [toggleFullscreen]);
 
   useEffect(() => {
     setEffectiveVideoSrc(streamInfo?.streamUrl || '');
@@ -576,18 +702,7 @@ export const PlayerPage: React.FC = () => {
     let usedFallback = preferProxy;
 
     const resumeIfWanted = () => {
-      if (wantPlayRef.current && video.paused) {
-        video.playbackRate = speed;
-        video
-          .play()
-          .then(() => {
-            setIsPlaying(true);
-            setIsBuffering(false);
-          })
-          .catch(() => {
-            setIsPlaying(false);
-          });
-      }
+      attemptAutoPlay(video);
     };
 
     const tryAutoDowngrade = (reason: string): boolean => {
@@ -807,14 +922,18 @@ export const PlayerPage: React.FC = () => {
       video.src = targetSrc;
       video.load();
     }
-    const onReady = () => setIsBuffering(false);
+    const onReady = () => {
+      setIsMediaReady(true);
+      setIsBuffering(false);
+      attemptAutoPlay(video);
+    };
     video.addEventListener('playing', onReady);
     video.addEventListener('canplay', onReady);
     return () => {
       video.removeEventListener('playing', onReady);
       video.removeEventListener('canplay', onReady);
     };
-  }, [useQuarkHdMp4, streamInfo?.hdMp4StreamUrl]);
+  }, [useQuarkHdMp4, streamInfo?.hdMp4StreamUrl, attemptAutoPlay]);
 
   const trackVideoPlayOnce = useCallback(
     (type: 'video_play' | 'share_open' = 'video_play') => {
@@ -895,14 +1014,17 @@ export const PlayerPage: React.FC = () => {
       }
       initialEpRef.current = ep.id;
       setStreamInfo(null);
+      setIsStreamResolving(true);
+      setIsMediaReady(false);
       setActiveEpisode(ep);
       autoCalibrateTriedRef.current.delete(courseId + ':' + ep.id);
       setSearchParams({ ep: ep.id }, { replace: true });
       pendingSeekRef.current = 0;
-      autoPlayPendingRef.current = autoPlayNext;
+      autoPlayPendingRef.current = true;
+      wantPlayRef.current = true;
       setCurrentTime(0);
       setMediaDuration(0);
-      setIsPlaying(autoPlayNext && !useRealVideo);
+      setIsPlaying(false);
       setAutoPauseBanner(false);
       setMaterialPageIdx(0);
       setRightTab('current');
@@ -910,12 +1032,12 @@ export const PlayerPage: React.FC = () => {
       lastQIdRef.current = ep.questions[0]?.id ?? null;
       showToast(autoPlayNext ? `自动连播下一集：${ep.code}《${ep.title}》` : `已切换选集 ${ep.code}《${ep.title}》`);
     },
-    [courseId, savedDrivesByEp, setSearchParams, showToast, useRealVideo]
+    [courseId, savedDrivesByEp, setSearchParams, showToast]
   );
 
-  // M2 + M7: 演示画布播放定时器与副作用解耦，不在 setState updater 中调用 handleSelectEpisode
+  // M2 + M7: 仅在明确为演示画布模式（demo_canvas）时启用演示定时器，真实视频加载期间绝不跑假进度条
   useEffect(() => {
-    if (useRealVideo || !isPlaying) return;
+    if (!isDemoCanvasMode || !isPlaying) return;
     const timer = window.setInterval(() => {
       const next = latestTimeRef.current + speed * 2;
       if (next >= totalDuration) {
@@ -933,7 +1055,7 @@ export const PlayerPage: React.FC = () => {
       setCurrentTime(next);
     }, 500);
     return () => window.clearInterval(timer);
-  }, [useRealVideo, isPlaying, speed, totalDuration, autoNext, course, activeEpisode, handleSelectEpisode]);
+  }, [isDemoCanvasMode, isPlaying, speed, totalDuration, autoNext, course, activeEpisode, handleSelectEpisode]);
 
   // H3: 播放期间每 15 秒自动上报观看进度，以及切后台/关闭页面/组件卸载时保存
   useEffect(() => {
@@ -996,6 +1118,29 @@ export const PlayerPage: React.FC = () => {
     persistHistory(clamped);
   };
 
+  const dismissHandoutAndPlay = () => {
+    setHandoutIntroVisible(false);
+    setAutoPauseBanner(false);
+    wantPlayRef.current = true;
+    const v = videoRef.current;
+    if (useRealVideo && v) {
+      if (v.muted && autoMutedNotice) {
+        v.muted = false;
+        setIsMuted(false);
+        setAutoMutedNotice(false);
+      }
+      if (v.paused) {
+        setIsBuffering(v.readyState < 3);
+        attemptAutoPlay(v);
+      }
+    } else if (isDemoCanvasMode && !isPlaying) {
+      setIsPlaying(true);
+      trackVideoPlayOnce('video_play');
+    } else if (!isShareRedirectMode && !streamError) {
+      setIsBuffering(true);
+    }
+  };
+
   const togglePlay = () => {
     if (handoutIntroVisible) setHandoutIntroVisible(false);
     setAutoPauseBanner(false);
@@ -1003,22 +1148,14 @@ export const PlayerPage: React.FC = () => {
       const v = videoRef.current;
       if (v.paused) {
         wantPlayRef.current = true;
+        if (v.muted && autoMutedNotice) {
+          v.muted = false;
+          setIsMuted(false);
+          setAutoMutedNotice(false);
+        }
         v.playbackRate = speed;
         setIsBuffering(v.readyState < 3);
-        v.play()
-          .then(() => {
-            setIsPlaying(true);
-            setIsBuffering(false);
-            trackVideoPlayOnce('video_play');
-          })
-          .catch(() => {
-            // If manifest/segments are still loading, MANIFEST_PARSED / onCanPlay will auto-start
-            if (v.readyState >= 3) {
-              wantPlayRef.current = false;
-              setIsPlaying(false);
-              setIsBuffering(false);
-            }
-          });
+        attemptAutoPlay(v);
       } else {
         wantPlayRef.current = false;
         v.pause();
@@ -1026,12 +1163,16 @@ export const PlayerPage: React.FC = () => {
         setIsBuffering(false);
         persistHistory(v.currentTime);
       }
-    } else {
+    } else if (isDemoCanvasMode) {
       setIsPlaying((prev) => {
         if (prev) persistHistory(currentTime);
         else trackVideoPlayOnce('video_play');
         return !prev;
       });
+    } else {
+      // 视频流仍在解析中：记录播放意图，加载完成立即自动起播，不启动假进度条
+      wantPlayRef.current = true;
+      setIsBuffering(true);
     }
   };
 
@@ -1054,6 +1195,7 @@ export const PlayerPage: React.FC = () => {
     if (Number.isFinite(v.duration) && v.duration > 0) {
       setMediaDuration(Math.floor(v.duration));
     }
+    setIsMediaReady(true);
     if (v.videoHeight > 0) {
       const h = v.videoHeight;
       setNativeResLabel(h >= 1000 ? '1080P' : h >= 700 ? '720P' : h >= 460 ? '480P' : `${h}P`);
@@ -1077,12 +1219,7 @@ export const PlayerPage: React.FC = () => {
     }
     if (autoPlayPendingRef.current || wantPlayRef.current) {
       autoPlayPendingRef.current = false;
-      v.play()
-        .then(() => {
-          setIsPlaying(true);
-          setIsBuffering(false);
-        })
-        .catch(() => {});
+      attemptAutoPlay(v);
     }
   };
 
@@ -1453,8 +1590,14 @@ export const PlayerPage: React.FC = () => {
         </div>
       )}
 
-      {/* 纯两栏结构：左栏视频+横向选集+考公笔记 | 右栏UP主头像+题目与选项/申论材料 */}
-      <div className="grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_440px] xl:grid-cols-[minmax(0,1fr)_470px] gap-5 items-start">
+      {/* 纯两栏结构（宽屏模式时视频铺满上方，题库区下沉全宽） */}
+      <div
+        className={
+          isTheaterMode
+            ? 'grid grid-cols-1 gap-5 items-start'
+            : 'grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_440px] xl:grid-cols-[minmax(0,1fr)_470px] gap-5 items-start'
+        }
+      >
         {/* ================= 左栏 ================= */}
         <section className="min-w-0 space-y-3.5">
           {/* 1. 标题与分享源状态 */}
@@ -1485,7 +1628,12 @@ export const PlayerPage: React.FC = () => {
 
           {/* 2. 仿 B 站视频播放器容器 */}
           <div className="rounded-xl border border-[#E3E5E7] bg-white shadow-xs">
-            <div className="relative aspect-video bg-[#111318] text-white select-none rounded-t-xl">
+            <div
+              ref={playerContainerRef}
+              className={`relative bg-[#111318] text-white select-none ${
+                isFullscreen ? 'w-screen h-screen rounded-none' : 'aspect-video rounded-t-xl'
+              }`}
+            >
               {useRealVideo ? (
                 <video
                   ref={videoRef}
@@ -1493,17 +1641,17 @@ export const PlayerPage: React.FC = () => {
                   poster={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover?size=poster&v=${encodeURIComponent(course.updatedAt)}`}
                   playsInline
                   onClick={togglePlay}
-                  className="w-full h-full object-contain bg-black cursor-pointer rounded-t-xl"
+                  onDoubleClick={() => void toggleFullscreen()}
+                  className={`w-full h-full object-contain bg-black cursor-pointer ${isFullscreen ? 'rounded-none' : 'rounded-t-xl'}`}
                   onLoadedMetadata={handleVideoLoadedMetadata}
                   onCanPlay={(e) => {
+                    setIsMediaReady(true);
                     setIsBuffering(false);
-                    if (wantPlayRef.current && e.currentTarget.paused) {
-                      e.currentTarget.playbackRate = speed;
-                      e.currentTarget.play().catch(() => {});
-                    }
+                    attemptAutoPlay(e.currentTarget);
                   }}
                   onWaiting={() => setIsBuffering(true)}
                   onPlaying={() => {
+                    setIsMediaReady(true);
                     setIsPlaying(true);
                     setIsBuffering(false);
                   }}
@@ -1594,8 +1742,8 @@ export const PlayerPage: React.FC = () => {
                     原视频文件：{activeEpisode.remoteFileName}
                   </div>
                 </div>
-              ) : (
-                /* 当分享源处于演示/待填Cookie状态时，呈现高保真课件板书画布 */
+              ) : isDemoCanvasMode ? (
+                /* 当分享源处于演示模式时，呈现课件板书画布 */
                 <div className="absolute inset-0 rounded-t-xl overflow-hidden p-4 sm:p-6 flex flex-col justify-between bg-gradient-to-br from-[#161B26] via-[#121620] to-[#0D1017]">
                   <div className="flex items-center justify-between text-xs text-slate-300/80 border-b border-white/10 pb-2">
                     <div className="flex items-center gap-2 min-w-0">
@@ -1628,81 +1776,132 @@ export const PlayerPage: React.FC = () => {
                       </div>
                     )}
                   </div>
-
-                  {subtitleOn && currentQuestion?.subtitle && (
-                    <div className="mx-auto max-w-2xl text-center mb-12">
-                      <span className="inline-block px-3 py-1 rounded-md bg-black/70 text-xs sm:text-sm text-white/95 leading-snug">
-                        {currentQuestion.subtitle}
-                      </span>
-                    </div>
-                  )}
+                </div>
+              ) : (
+                /* 正在解析真实网盘流前的视频封面底图（绝不显示假板书或假进度） */
+                <div className={`absolute inset-0 overflow-hidden bg-black ${isFullscreen ? 'rounded-none' : 'rounded-t-xl'}`}>
+                  <img
+                    src={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover?size=poster&v=${encodeURIComponent(course.updatedAt)}`}
+                    alt=""
+                    className="w-full h-full object-contain opacity-65"
+                  />
                 </div>
               )}
 
-              {/* 缓冲加载提示 */}
-              {useRealVideo && isBuffering && !handoutIntroVisible && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center z-10">
-                  <div className="px-3.5 py-2 rounded-full bg-black/70 text-white text-xs font-medium flex items-center gap-2 backdrop-blur-xs">
-                    <RefreshCw className="w-3.5 h-3.5 animate-spin text-[#00AEEC]" />
-                    <span>{useQuarkHdMp4 ? '正在加载夸克高清原画视频...' : '正在加载网盘视频分片...'}</span>
+              {/* 转圈加载图标（视频流解析中 / 尚未加载完成 / 缓冲中） */}
+              {(isVideoLoading || (useRealVideo && isBuffering)) && !isShareRedirectMode && !streamError && (
+                <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2.5 z-10 bg-black/25">
+                  <div className="w-12 h-12 rounded-full bg-black/70 backdrop-blur-xs border border-white/15 flex items-center justify-center shadow-lg">
+                    <Loader2 className="w-6 h-6 animate-spin text-[#00AEEC]" />
+                  </div>
+                  <div className="px-3.5 py-1 rounded-full bg-black/70 text-white text-xs font-medium backdrop-blur-xs">
+                    {isStreamResolving || !streamInfo
+                      ? '正在解析网盘视频流...'
+                      : useQuarkHdMp4
+                        ? '正在加载夸克高清原画视频...'
+                        : '正在加载视频分片...'}
                   </div>
                 </div>
               )}
 
+              {/* 浏览器策略静音起播后的一键开启声音提示 */}
+              {autoMutedNotice && isPlaying && useRealVideo && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    toggleMute();
+                  }}
+                  className="absolute top-3 left-3 z-20 inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-black/75 hover:bg-[#FB7299] text-white text-xs font-semibold border border-white/20 shadow-lg backdrop-blur-xs transition-colors"
+                >
+                  <VolumeX className="w-3.5 h-3.5" />
+                  <span>已静音自动播放 · 点击开启声音</span>
+                </button>
+              )}
+
               {/* 中央播放键 */}
-              {!isPlaying && !isBuffering && !handoutIntroVisible && !isShareRedirectMode && (
+              {!isPlaying && !isVideoLoading && !isBuffering && !handoutIntroVisible && !isShareRedirectMode && !streamError && (
                 <button
                   onClick={togglePlay}
+                  aria-label="播放视频"
                   className="absolute inset-0 m-auto w-14 h-14 rounded-full bg-black/55 hover:bg-[#FB7299] text-white flex items-center justify-center transition-all backdrop-blur-xs border border-white/20 shadow-lg"
                 >
                   <Play className="w-7 h-7 fill-current ml-0.5" />
                 </button>
               )}
 
-              {/* 底部控制条 + 分段题目进度条 */}
-              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/65 to-transparent pt-7 pb-2.5 px-3 sm:px-4">
-                <div
-                  className="relative py-2 cursor-pointer"
-                  onClick={(e) => {
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
-                    seekTo(ratio * totalDuration);
-                  }}
-                >
-                  <div className="relative h-1.5 w-full rounded-full bg-white/25 flex gap-0.5">
-                    {questions.map((q) => {
-                      const widthPct = ((q.endSec - q.startSec) / totalDuration) * 100;
-                      let fillPct = 0;
-                      if (currentTime >= q.endSec) fillPct = 100;
-                      else if (currentTime > q.startSec) {
-                        fillPct = ((currentTime - q.startSec) / Math.max(1, q.endSec - q.startSec)) * 100;
-                      }
-                      const active = currentQuestion?.id === q.id;
-                      return (
-                        <div
-                          key={q.id}
-                          style={{ width: `${widthPct}%` }}
-                          className="h-full bg-white/25 rounded-full overflow-hidden"
-                          title={`Q${q.id} · ${formatTime(q.startSec)} ${q.module}`}
-                        >
+              {/* 底部控制条 + 加载条 / 真实分段题目进度条 */}
+              <div className="absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/90 via-black/65 to-transparent pt-7 pb-2.5 px-3 sm:px-4 z-20">
+                {isVideoLoading ? (
+                  <div className="relative py-2 cursor-wait" title="正在加载视频时长与分片...">
+                    <div className="relative h-1.5 w-full rounded-full bg-white/20 overflow-hidden">
+                      <div className="kg-loading-bar absolute inset-y-0 left-0 w-2/5 rounded-full bg-gradient-to-r from-[#00AEEC] via-[#FB7299] to-[#00AEEC]" />
+                    </div>
+                  </div>
+                ) : (
+                  <div
+                    className="relative py-2 cursor-pointer"
+                    onClick={(e) => {
+                      const rect = e.currentTarget.getBoundingClientRect();
+                      const ratio = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+                      seekTo(ratio * totalDuration);
+                    }}
+                  >
+                    <div className="relative h-1.5 w-full rounded-full bg-white/25 flex gap-0.5">
+                      {questions.length > 0 ? (
+                        questions.map((q) => {
+                          const widthPct = ((q.endSec - q.startSec) / totalDuration) * 100;
+                          let fillPct = 0;
+                          if (currentTime >= q.endSec) fillPct = 100;
+                          else if (currentTime > q.startSec) {
+                            fillPct = ((currentTime - q.startSec) / Math.max(1, q.endSec - q.startSec)) * 100;
+                          }
+                          const active = currentQuestion?.id === q.id;
+                          return (
+                            <div
+                              key={q.id}
+                              style={{ width: `${widthPct}%` }}
+                              className="h-full bg-white/25 rounded-full overflow-hidden"
+                              title={`Q${q.id} · ${formatTime(q.startSec)} ${q.module}`}
+                            >
+                              <div
+                                className={`h-full ${active ? 'bg-[#FB7299]' : 'bg-[#00AEEC]'}`}
+                                style={{ width: `${fillPct}%` }}
+                              />
+                            </div>
+                          );
+                        })
+                      ) : (
+                        <div className="h-full w-full rounded-full overflow-hidden bg-white/25">
                           <div
-                            className={`h-full ${active ? 'bg-[#FB7299]' : 'bg-[#00AEEC]'}`}
-                            style={{ width: `${fillPct}%` }}
+                            className="h-full bg-[#FB7299]"
+                            style={{ width: `${Math.min(100, (currentTime / Math.max(1, totalDuration)) * 100)}%` }}
                           />
                         </div>
-                      );
-                    })}
-                    <div
-                      className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white border-2 border-[#FB7299] shadow"
-                      style={{ left: `${Math.min(100, (currentTime / totalDuration) * 100)}%` }}
-                    />
+                      )}
+                      <div
+                        className="pointer-events-none absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-3.5 h-3.5 rounded-full bg-white border-2 border-[#FB7299] shadow"
+                        style={{ left: `${Math.min(100, (currentTime / Math.max(1, totalDuration)) * 100)}%` }}
+                      />
+                    </div>
                   </div>
-                </div>
+                )}
 
                 <div className="flex items-center justify-between gap-2 text-xs text-white/90 pt-0.5">
                   <div className="flex items-center gap-1.5 sm:gap-2.5">
-                    <button onClick={togglePlay} className="hover:text-[#FB7299] p-1">
-                      {isPlaying ? <Pause className="w-4 h-4 fill-current" /> : <Play className="w-4 h-4 fill-current" />}
+                    <button
+                      onClick={togglePlay}
+                      disabled={isVideoLoading}
+                      className="hover:text-[#FB7299] disabled:opacity-50 p-1"
+                      title={isVideoLoading ? '视频加载中' : isPlaying ? '暂停' : '播放'}
+                    >
+                      {isVideoLoading ? (
+                        <Loader2 className="w-4 h-4 animate-spin text-[#00AEEC]" />
+                      ) : isPlaying ? (
+                        <Pause className="w-4 h-4 fill-current" />
+                      ) : (
+                        <Play className="w-4 h-4 fill-current" />
+                      )}
                     </button>
 
                     {/* 上一题 | 当前题号下拉选听 | 下一题 */}
@@ -1808,8 +2007,8 @@ export const PlayerPage: React.FC = () => {
                       </button>
                     </div>
 
-                    <span className="font-mono tabular-nums">
-                      {formatTime(currentTime)} / {formatTime(totalDuration)}
+                    <span className="font-mono tabular-nums text-white/85">
+                      {isVideoLoading ? '加载中...' : `${formatTime(currentTime)} / ${formatTime(totalDuration)}`}
                     </span>
                   </div>
 
@@ -1905,14 +2104,41 @@ export const PlayerPage: React.FC = () => {
                         )}
                       </div>
                     )}
-                    <button onClick={cycleSpeed} className="px-2 py-0.5 rounded hover:bg-white/15 font-mono">
+                    <button onClick={cycleSpeed} className="px-2 py-0.5 rounded hover:bg-white/15 font-mono" title="切换倍速">
                       {speed}x
                     </button>
+                    {useRealVideo && (
+                      <button
+                        type="button"
+                        onClick={toggleMute}
+                        className="p-1.5 rounded hover:bg-white/15 text-white/90 hover:text-white transition-colors"
+                        title={isMuted ? '开启声音' : '静音'}
+                        aria-label={isMuted ? '开启声音' : '静音'}
+                      >
+                        {isMuted ? <VolumeX className="w-4 h-4 text-[#FB7299]" /> : <Volume2 className="w-4 h-4" />}
+                      </button>
+                    )}
+                    {!isFullscreen && (
+                      <button
+                        type="button"
+                        onClick={() => setIsTheaterMode((v) => !v)}
+                        className={`hidden lg:inline-flex items-center p-1.5 rounded transition-colors ${
+                          isTheaterMode ? 'bg-[#00AEEC]/30 text-[#7ADFFF]' : 'hover:bg-white/15 text-white/90 hover:text-white'
+                        }`}
+                        title={isTheaterMode ? '退出宽屏' : '宽屏放大'}
+                        aria-label={isTheaterMode ? '退出宽屏' : '宽屏放大'}
+                      >
+                        {isTheaterMode ? <Minimize2 className="w-4 h-4" /> : <RectangleHorizontal className="w-4 h-4" />}
+                      </button>
+                    )}
                     <button
-                      onClick={() => setSubtitleOn((v) => !v)}
-                      className={`px-2 py-0.5 rounded ${subtitleOn ? 'bg-[#00AEEC]/30 text-[#7ADFFF]' : 'bg-white/10 text-white/60'}`}
+                      type="button"
+                      onClick={() => void toggleFullscreen()}
+                      className="inline-flex items-center p-1.5 rounded hover:bg-white/15 text-white/90 hover:text-white transition-colors"
+                      title={isFullscreen ? '退出全屏 (Esc)' : '全屏播放 (F)'}
+                      aria-label={isFullscreen ? '退出全屏' : '全屏播放'}
                     >
-                      AI字幕
+                      {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
                     </button>
                   </div>
                 </div>
@@ -3042,7 +3268,7 @@ export const PlayerPage: React.FC = () => {
       {handoutIntroVisible && (
         <div
           className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto"
-          onClick={() => setHandoutIntroVisible(false)}
+          onClick={dismissHandoutAndPlay}
         >
           <div
             className="w-full max-w-md max-h-[90dvh] overflow-y-auto rounded-2xl bg-[#181B22] border border-white/15 shadow-2xl"
@@ -3058,7 +3284,7 @@ export const PlayerPage: React.FC = () => {
                 <div className="flex items-center gap-2">
                   <span className="text-slate-400 hidden sm:inline">支持站点 · 免费公益运营</span>
                   <button
-                    onClick={() => setHandoutIntroVisible(false)}
+                    onClick={dismissHandoutAndPlay}
                     aria-label="关闭提示"
                     className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 transition-colors"
                   >
@@ -3162,10 +3388,7 @@ export const PlayerPage: React.FC = () => {
                   </span>
                 </button>
                 <button
-                  onClick={() => {
-                    setHandoutIntroVisible(false);
-                    togglePlay();
-                  }}
+                  onClick={dismissHandoutAndPlay}
                   className="px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-medium transition-colors shrink-0"
                 >
                   {savedDrives.length > 0 ? '开始听课 ▶' : '已做完，直接听课 →'}
