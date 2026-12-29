@@ -16,9 +16,9 @@ import {
   MessageSquareWarning,
   Minimize,
   Minimize2,
+  PanelRight,
   Pause,
   Play,
-  RectangleHorizontal,
   RefreshCw,
   Trash2,
   Video,
@@ -138,6 +138,7 @@ export const PlayerPage: React.FC = () => {
   const [loading, setLoading] = useState(true);
 
   // Playback state
+  const splitStageRef = useRef<HTMLDivElement | null>(null);
   const playerContainerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const playlistScrollRef = useRef<HTMLDivElement | null>(null);
@@ -546,7 +547,8 @@ export const PlayerPage: React.FC = () => {
   }, []);
 
   const toggleFullscreen = useCallback(async () => {
-    const container = playerContainerRef.current;
+    // 在放大刷题模式下全屏整个分栏容器（视频+右侧题目同时真全屏且互不遮挡）；普通模式下仅全屏视频窗口
+    const container = isTheaterMode ? splitStageRef.current || playerContainerRef.current : playerContainerRef.current;
     const video = videoRef.current as (HTMLVideoElement & { webkitEnterFullscreen?: () => void }) | null;
     if (!container) return;
     const doc = document as Document & {
@@ -565,10 +567,19 @@ export const PlayerPage: React.FC = () => {
         else if (video?.webkitEnterFullscreen) video.webkitEnterFullscreen();
       }
     } catch {
-      // 兜底切换到网页宽屏放大
+      // 兜底切换到网页放大分栏模式
       setIsTheaterMode((v) => !v);
     }
-  }, []);
+  }, [isTheaterMode]);
+
+  useEffect(() => {
+    if (!isTheaterMode) return;
+    const prevOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prevOverflow;
+    };
+  }, [isTheaterMode]);
 
   useEffect(() => {
     const onFsChange = () => {
@@ -589,6 +600,10 @@ export const PlayerPage: React.FC = () => {
       if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target as HTMLElement | null)?.isContentEditable) {
         return;
       }
+      if (e.key === 'Escape' && isTheaterMode && !document.fullscreenElement) {
+        setIsTheaterMode(false);
+        return;
+      }
       if ((e.key === 'f' || e.key === 'F') && !e.ctrlKey && !e.metaKey && !e.altKey) {
         e.preventDefault();
         void toggleFullscreen();
@@ -596,7 +611,7 @@ export const PlayerPage: React.FC = () => {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [toggleFullscreen]);
+  }, [toggleFullscreen, isTheaterMode]);
 
   useEffect(() => {
     setEffectiveVideoSrc(streamInfo?.streamUrl || '');
@@ -1590,18 +1605,25 @@ export const PlayerPage: React.FC = () => {
         </div>
       )}
 
-      {/* 纯两栏结构（宽屏模式时视频铺满上方，题库区下沉全宽） */}
+      {/* 纯两栏结构（放大分栏刷题模式：100% 视口左右分栏，左侧大屏视频 + 右侧题目与选项，互不遮挡） */}
       <div
+        ref={splitStageRef}
         className={
           isTheaterMode
-            ? 'grid grid-cols-1 gap-5 items-start'
+            ? 'fixed inset-0 z-40 w-screen h-screen bg-[#0D1017] flex flex-col lg:flex-row overflow-hidden'
             : 'grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_440px] xl:grid-cols-[minmax(0,1fr)_470px] gap-5 items-start'
         }
       >
         {/* ================= 左栏 ================= */}
-        <section className="min-w-0 space-y-3.5">
+        <section
+          className={
+            isTheaterMode
+              ? 'flex-1 min-w-0 h-[54vh] lg:h-full flex flex-col bg-black overflow-hidden'
+              : 'min-w-0 space-y-3.5'
+          }
+        >
           {/* 1. 标题与分享源状态 */}
-          <div className="space-y-1.5">
+          <div className={isTheaterMode ? 'hidden' : 'space-y-1.5'}>
             <div className="flex flex-wrap items-center gap-2">
               <span className="px-2 py-0.5 rounded text-xs font-semibold bg-[#FB7299]/15 text-[#FB7299]">
                 {course.examCategory} · {activeEpisode.subjectLabel}
@@ -1627,11 +1649,21 @@ export const PlayerPage: React.FC = () => {
           </div>
 
           {/* 2. 仿 B 站视频播放器容器 */}
-          <div className="rounded-xl border border-[#E3E5E7] bg-white shadow-xs">
+          <div
+            className={
+              isTheaterMode
+                ? 'flex-1 min-h-0 flex flex-col bg-black'
+                : 'rounded-xl border border-[#E3E5E7] bg-white shadow-xs'
+            }
+          >
             <div
               ref={playerContainerRef}
               className={`relative bg-[#111318] text-white select-none ${
-                isFullscreen ? 'w-screen h-screen rounded-none' : 'aspect-video rounded-t-xl'
+                isFullscreen && !isTheaterMode
+                  ? 'w-screen h-screen rounded-none'
+                  : isTheaterMode
+                    ? 'flex-1 min-h-0 w-full rounded-none'
+                    : 'aspect-video rounded-t-xl'
               }`}
             >
               {useRealVideo ? (
@@ -1642,7 +1674,9 @@ export const PlayerPage: React.FC = () => {
                   playsInline
                   onClick={togglePlay}
                   onDoubleClick={() => void toggleFullscreen()}
-                  className={`w-full h-full object-contain bg-black cursor-pointer ${isFullscreen ? 'rounded-none' : 'rounded-t-xl'}`}
+                  className={`w-full h-full object-contain bg-black cursor-pointer ${
+                    isFullscreen || isTheaterMode ? 'rounded-none' : 'rounded-t-xl'
+                  }`}
                   onLoadedMetadata={handleVideoLoadedMetadata}
                   onCanPlay={(e) => {
                     setIsMediaReady(true);
@@ -2118,24 +2152,25 @@ export const PlayerPage: React.FC = () => {
                         {isMuted ? <VolumeX className="w-4 h-4 text-[#FB7299]" /> : <Volume2 className="w-4 h-4" />}
                       </button>
                     )}
-                    {!isFullscreen && (
-                      <button
-                        type="button"
-                        onClick={() => setIsTheaterMode((v) => !v)}
-                        className={`hidden lg:inline-flex items-center p-1.5 rounded transition-colors ${
-                          isTheaterMode ? 'bg-[#00AEEC]/30 text-[#7ADFFF]' : 'hover:bg-white/15 text-white/90 hover:text-white'
-                        }`}
-                        title={isTheaterMode ? '退出宽屏' : '宽屏放大'}
-                        aria-label={isTheaterMode ? '退出宽屏' : '宽屏放大'}
-                      >
-                        {isTheaterMode ? <Minimize2 className="w-4 h-4" /> : <RectangleHorizontal className="w-4 h-4" />}
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onClick={() => setIsTheaterMode((v) => !v)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 rounded text-xs font-medium transition-colors ${
+                        isTheaterMode
+                          ? 'bg-[#FB7299] text-white hover:bg-[#ff5e8c]'
+                          : 'bg-white/10 hover:bg-white/20 text-white/95'
+                      }`}
+                      title={isTheaterMode ? '退出放大分栏刷题模式 (Esc)' : '放大视频窗口并在右侧并排显示题目与选项（不遮挡视频）'}
+                      aria-label={isTheaterMode ? '退出放大分栏' : '放大刷题'}
+                    >
+                      {isTheaterMode ? <Minimize2 className="w-3.5 h-3.5" /> : <PanelRight className="w-3.5 h-3.5" />}
+                      <span className="hidden sm:inline">{isTheaterMode ? '退出放大' : '放大刷题'}</span>
+                    </button>
                     <button
                       type="button"
                       onClick={() => void toggleFullscreen()}
                       className="inline-flex items-center p-1.5 rounded hover:bg-white/15 text-white/90 hover:text-white transition-colors"
-                      title={isFullscreen ? '退出全屏 (Esc)' : '全屏播放 (F)'}
+                      title={isFullscreen ? '退出全屏 (Esc)' : isTheaterMode ? '分栏真全屏 (F)' : '纯视频全屏 (F)'}
                       aria-label={isFullscreen ? '退出全屏' : '全屏播放'}
                     >
                       {isFullscreen ? <Minimize className="w-4 h-4" /> : <Maximize className="w-4 h-4" />}
@@ -2184,7 +2219,13 @@ export const PlayerPage: React.FC = () => {
             )}
 
             {/* 播放器底部速记条 */}
-            <div className="px-3 sm:px-4 py-2.5 border-t border-[#E3E5E7] bg-white rounded-b-xl flex flex-wrap items-center justify-between gap-2.5 text-xs">
+            <div
+              className={
+                isTheaterMode
+                  ? 'hidden'
+                  : 'px-3 sm:px-4 py-2.5 border-t border-[#E3E5E7] bg-white rounded-b-xl flex flex-wrap items-center justify-between gap-2.5 text-xs'
+              }
+            >
               <div className="flex flex-wrap items-center gap-3 text-[#61666D]">
                 <span>
                   当前定位：
@@ -2226,6 +2267,7 @@ export const PlayerPage: React.FC = () => {
             </div>
           </div>
 
+          <div className={isTheaterMode ? 'hidden' : 'space-y-3.5'}>
           {/* 3. 学习操作栏（标记掌握 + 错题本 + 自选网盘转存讲义） */}
           <div className="flex flex-wrap items-center justify-between gap-3 py-2 border-b border-[#E3E5E7] text-xs">
             <div className="flex flex-wrap items-center gap-2 sm:gap-3">
@@ -2735,33 +2777,81 @@ export const PlayerPage: React.FC = () => {
               </div>
             )}
           </div>
+          </div>
         </section>
 
         {/* ================= 右栏：仿 B 站 UP主紧凑头像 + 题目与选项 / 申论整卷材料 ================= */}
-        <aside className="space-y-3.5 lg:sticky lg:top-[72px] min-w-0">
-          {/* 仿 B 站 UP 主紧凑头像栏 */}
-          <div className="flex items-center justify-between gap-3 px-1">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-[#00AEEC] to-[#FB7299] flex items-center justify-center text-white font-bold text-base shrink-0 shadow-xs ring-2 ring-[#FB7299]/25">
-                师
-              </div>
-              <div className="min-w-0 leading-tight space-y-0.5">
-                <div className="flex items-center gap-1.5">
-                  <span className="font-bold text-sm text-[#18191C] truncate">{course.teacher} · 公考主讲</span>
-                  <span className="px-1.5 py-0.5 rounded bg-[#FB7299]/15 text-[#FB7299] text-xs font-medium shrink-0">讲师</span>
+        <aside
+          className={
+            isTheaterMode
+              ? 'w-full lg:w-[400px] xl:w-[440px] shrink-0 h-[46vh] lg:h-full bg-white border-t lg:border-t-0 lg:border-l border-[#E3E5E7] flex flex-col overflow-hidden'
+              : 'space-y-3.5 lg:sticky lg:top-[72px] min-w-0'
+          }
+        >
+          {/* 放大刷题模式顶部条 / 普通模式仿 B 站 UP 主紧凑头像栏 */}
+          {isTheaterMode ? (
+            <div className="px-3.5 py-2.5 bg-[#F6F7F8] border-b border-[#E3E5E7] flex items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <div className="text-xs font-bold text-[#18191C] truncate" title={`【${activeEpisode.code}】${activeEpisode.title}`}>
+                  【{activeEpisode.code}】{activeEpisode.title}
                 </div>
-                <div className="text-xs text-[#61666D] truncate">
-                  {course.examCategory} · 共 {course.episodes.length} 集已同步
+                <div className="text-[11px] text-[#61666D] flex items-center gap-2">
+                  <span>放大分栏刷题 · 不遮挡视频</span>
+                  <label className="inline-flex items-center gap-1 cursor-pointer select-none text-[#18191C]">
+                    <input
+                      type="checkbox"
+                      checked={autoPauseOnQuestion}
+                      onChange={(e) => setAutoPauseOnQuestion(e.target.checked)}
+                      className="accent-[#FB7299]"
+                    />
+                    <span>换题暂停</span>
+                  </label>
                 </div>
               </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (document.fullscreenElement) {
+                    void document.exitFullscreen().catch(() => {});
+                  }
+                  setIsTheaterMode(false);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white border border-[#E3E5E7] hover:border-[#FB7299] hover:text-[#FB7299] text-xs font-semibold text-[#18191C] shrink-0 transition-colors"
+              >
+                <Minimize2 className="w-3.5 h-3.5" />
+                <span>退出放大</span>
+              </button>
             </div>
-            <span className="px-2.5 py-1 rounded-full bg-[#00AEEC]/15 text-[#00AEEC] text-xs font-medium shrink-0">
-              {stageLabel}
-            </span>
-          </div>
+          ) : (
+            <div className="flex items-center justify-between gap-3 px-1">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-11 h-11 rounded-full bg-gradient-to-tr from-[#00AEEC] to-[#FB7299] flex items-center justify-center text-white font-bold text-base shrink-0 shadow-xs ring-2 ring-[#FB7299]/25">
+                  师
+                </div>
+                <div className="min-w-0 leading-tight space-y-0.5">
+                  <div className="flex items-center gap-1.5">
+                    <span className="font-bold text-sm text-[#18191C] truncate">{course.teacher} · 公考主讲</span>
+                    <span className="px-1.5 py-0.5 rounded bg-[#FB7299]/15 text-[#FB7299] text-xs font-medium shrink-0">讲师</span>
+                  </div>
+                  <div className="text-xs text-[#61666D] truncate">
+                    {course.examCategory} · 共 {course.episodes.length} 集已同步
+                  </div>
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded-full bg-[#00AEEC]/15 text-[#00AEEC] text-xs font-medium shrink-0">
+                {stageLabel}
+              </span>
+            </div>
+          )}
 
           {/* 右侧主卡片 */}
-          <div className="rounded-xl bg-white border border-[#E3E5E7] shadow-xs overflow-hidden flex flex-col">
+          <div
+            className={
+              isTheaterMode
+                ? 'flex-1 min-h-0 overflow-y-auto bg-white flex flex-col'
+                : 'rounded-xl bg-white border border-[#E3E5E7] shadow-xs overflow-hidden flex flex-col'
+            }
+          >
             {/* 顶部标签：行测 2 标签 / 申论 3 标签（独立整卷给定材料分页） */}
             <div
               className={`grid ${isShenlun ? 'grid-cols-3' : 'grid-cols-2'} border-b border-[#E3E5E7] bg-[#F6F7F8]/60 text-xs font-semibold`}
