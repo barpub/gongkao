@@ -315,7 +315,10 @@ export class StreamProxy {
   private readonly allow: Set<string>;
   private readonly cache = new Map<string, { expires: number; target: Promise<StreamTarget> }>();
   private readonly m3u8Cache = new Map<string, { expires: number; playlist: Promise<M3u8Playlist> }>();
-  private readonly playlistRegistry = new Map<string, { urls: string[]; referer?: string; provider?: CloudProvider; expiresAt: number }>();
+  private readonly playlistRegistry = new Map<
+    string,
+    { urls: string[]; referer?: string; provider?: CloudProvider; cookie?: string; expiresAt: number }
+  >();
   private readonly segBufferCache = new Map<string, { buf: Buffer; ct: string; expiresAt: number }>();
   private readonly segInFlight = new Map<string, Promise<{ buf: Buffer; ct: string }>>();
   private segCacheBytes = 0;
@@ -346,8 +349,10 @@ export class StreamProxy {
 
   private signSegment(url: string, referer?: string, playlistKey?: string, index?: number, provider?: CloudProvider): string {
     const payloadObj: Record<string, unknown> = { u: url, r: referer || '', e: Date.now() + segTokenTtlMs };
-    if (playlistKey !== undefined && index !== undefined) {
+    if (playlistKey !== undefined) {
       payloadObj.p = playlistKey;
+    }
+    if (index !== undefined) {
       payloadObj.i = index;
     }
     if (provider) {
@@ -373,12 +378,12 @@ export class StreamProxy {
     return { url: parsed.u, referer: parsed.r || undefined, playlistKey: parsed.p, index: parsed.i, provider: parsed.v };
   }
 
-  private segmentCookieFor(url: string, provider?: CloudProvider): string | undefined {
+  private segmentCookieFor(url: string, provider?: CloudProvider, cookieOverride?: string): string | undefined {
     if (!provider || provider === 'baidu') return undefined;
     try {
       const parsed = new URL(url);
       if (parsed.protocol !== 'https:' || !providerHost(provider, parsed.hostname)) return undefined;
-      return this.cloudConfig?.cookieFor(provider) || undefined;
+      return cookieOverride || this.cloudConfig?.cookieFor(provider) || undefined;
     } catch {
       return undefined;
     }
@@ -412,7 +417,12 @@ export class StreamProxy {
     return { buf: entry.buf, ct: entry.ct };
   }
 
-  private async fetchSegmentBuffered(url: string, referer?: string, provider?: CloudProvider): Promise<{ buf: Buffer; ct: string }> {
+  private async fetchSegmentBuffered(
+    url: string,
+    referer?: string,
+    provider?: CloudProvider,
+    cookieOverride?: string,
+  ): Promise<{ buf: Buffer; ct: string }> {
     const cached = this.getSegCache(url);
     if (cached) return cached;
 
@@ -424,7 +434,7 @@ export class StreamProxy {
       const timeout = setTimeout(() => controller.abort(), 18_000).unref();
       let upstream: IncomingMessage | undefined;
       try {
-        const cookie = this.segmentCookieFor(url, provider);
+        const cookie = this.segmentCookieFor(url, provider, cookieOverride);
         upstream = await openStream({ url, referer, cookie }, { method: 'GET', headers: {} }, controller.signal, this.allow, true);
         if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
           throw new ApiError(502, '网盘分片拉取失败');
@@ -465,7 +475,7 @@ export class StreamProxy {
       const targetUrl = reg.urls[idx];
       if (!targetUrl || this.getSegCache(targetUrl) || this.segInFlight.has(targetUrl)) continue;
       this.activePrefetches++;
-      void this.fetchSegmentBuffered(targetUrl, reg.referer, reg.provider)
+      void this.fetchSegmentBuffered(targetUrl, reg.referer, reg.provider, reg.cookie)
         .catch(() => {})
         .finally(() => {
           this.activePrefetches = Math.max(0, this.activePrefetches - 1);
@@ -539,7 +549,7 @@ export class StreamProxy {
         out.push(raw.replace(/URI="([^"]+)"/g, (_m, uri: string) => {
           const abs = new URL(uri, playlist.baseUrl).href;
           checkDestination(abs, this.allow);
-          return proxySegments ? `URI="/api/stream/hls-seg?t=${encodeURIComponent(this.signSegment(abs, playlist.referer, undefined, undefined, provider))}"` : `URI="${abs}"`;
+          return proxySegments ? `URI="/api/stream/hls-seg?t=${encodeURIComponent(this.signSegment(abs, playlist.referer, playlistKey, undefined, provider))}"` : `URI="${abs}"`;
         }));
         continue;
       }
@@ -561,6 +571,7 @@ export class StreamProxy {
         urls: segUrls,
         referer: playlist.referer,
         provider,
+        cookie: playlist.cookie,
         expiresAt: Date.now() + segTokenTtlMs,
       });
     }
@@ -898,7 +909,8 @@ export class StreamProxy {
     const effectiveQuality = requestedQuality ?? this.cloudConfig?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
     const forceRefresh = req.query.refresh === '1';
     const playlist = await this.fetchM3u8(entry, file, requestedQuality, forceRefresh);
-    const proxySegments = req.query.proxySegments === '1';
+    const proxySegments =
+      req.query.proxySegments === '1' || (entry.source.provider !== 'baidu' && Boolean(playlist.cookie));
     const playlistKey = `${entry.source.id}/${expectedV}/${file.id}/${effectiveQuality}`;
     const body = this.rewriteM3u8(playlist, proxySegments, playlistKey, entry.source.provider);
     // Warm up the first few segments in parallel immediately so playback starts without stalling!
@@ -937,6 +949,7 @@ export class StreamProxy {
     const token = typeof req.query.t === 'string' ? req.query.t : '';
     if (!token) throw deny();
     const { url, referer, playlistKey, index, provider } = this.verifySegment(token);
+    const regCookie = playlistKey ? this.playlistRegistry.get(playlistKey)?.cookie : undefined;
 
     // Keep lookahead bounded across viewers.
     this.schedulePrefetch(playlistKey, index);
@@ -944,7 +957,7 @@ export class StreamProxy {
     // Fast path: serve from RAM prefetch buffer (or deduplicated in-flight prefetch) when no byte range requested.
     if (!req.headers.range) {
       try {
-        const { buf, ct } = await this.fetchSegmentBuffered(url, referer, provider);
+        const { buf, ct } = await this.fetchSegmentBuffered(url, referer, provider, regCookie);
         if (res.destroyed) return;
         res
           .status(200)
@@ -968,7 +981,7 @@ export class StreamProxy {
     res.once('close', abort);
     let upstream: IncomingMessage | undefined;
     try {
-      const cookie = this.segmentCookieFor(url, provider);
+      const cookie = this.segmentCookieFor(url, provider, regCookie);
       upstream = await openStream({ url, referer, cookie }, req, controller.signal, this.allow, true);
       if (upstream.statusCode !== 200 && upstream.statusCode !== 206) {
         throw new ApiError(502, '网盘分片拉取失败');

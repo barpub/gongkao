@@ -207,3 +207,55 @@ test('真实笔记发布桥接接受标准包，仅向用户返回匹配目标�
   url = 'https://malicious.example/s/fake';
   await api.json('/notes/transfer', { method: 'POST', token, body: { provider: 'baidu' } }, 502);
 });
+
+test('夸克 v2/play 转发 Set-Cookie 中的 Video-Auth 与刷新后的 __puus 到 M3U8 和 MP4 播放链路', async t => {
+  const realFetch = globalThis.fetch;
+  let seenM3u8Cookie = '';
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  globalThis.fetch = async (input, init) => {
+    const href = String(input);
+    if (href.startsWith('https://drive-pc.quark.cn/1/clouddrive/file/v2/play')) {
+      const headers = new Headers({ 'Content-Type': 'application/json' });
+      headers.append('set-cookie', '__puus=fresh_puus_token; Path=/; HttpOnly');
+      headers.append('set-cookie', 'Video-Auth=video_auth_sig_99; Path=/; HttpOnly');
+      return new Response(
+        JSON.stringify({
+          code: 0,
+          message: 'ok',
+          data: {
+            video_list: [
+              { resolution: 'normal', video_info: { format: 'mp4', success: true, url: 'https://video-play-m4-zb.drive.quark.cn/v.mp4?auth_key=1' } },
+              { resolution: 'low', video_info: { format: 'm3u8', success: true, url: 'https://video-h-ekwe-zb.drive.quark.cn/index.m3u8?auth_key=2' } },
+            ],
+          },
+        }),
+        { status: 200, headers },
+      );
+    }
+    if (href.startsWith('https://video-h-ekwe-zb.drive.quark.cn/index.m3u8')) {
+      seenM3u8Cookie = String(new Headers(init?.headers).get('cookie') || '');
+      if (!seenM3u8Cookie.includes('Video-Auth=video_auth_sig_99') || !seenM3u8Cookie.includes('__puus=fresh_puus_token')) {
+        return new Response('412 Precondition Failed', { status: 412 });
+      }
+      return new Response('#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:6.0,\nseg0.ts\n#EXT-X-ENDLIST\n', { status: 200 });
+    }
+    throw new Error(`Unexpected fetch in Quark Video-Auth test: ${href}`);
+  };
+
+  const adapters = createAdapters({ QUARK_COOKIE: '__pus=old_pus; __puus=old_puus; other=1' });
+  const src = source('quark');
+  const file = { id: 'fid_quark_1', name: '01.法理学.mp4', size: 123456, modifiedAt: '2026-12-29T00:00:00Z' };
+
+  const playlist = await adapters.quark.resolveM3u8(src, file, 'M3U8_AUTO_480');
+  assert.match(seenM3u8Cookie, /__puus=fresh_puus_token/);
+  assert.match(seenM3u8Cookie, /Video-Auth=video_auth_sig_99/);
+  assert.match(seenM3u8Cookie, /__pus=old_pus/);
+  assert.match(playlist.cookie || '', /Video-Auth=video_auth_sig_99/);
+  assert.match(playlist.playlist, /#EXTM3U/);
+
+  const mp4 = await adapters.quark.resolveStreamUrl(src, file);
+  assert.equal(mp4.url, 'https://video-play-m4-zb.drive.quark.cn/v.mp4?auth_key=1');
+  assert.match(mp4.cookie || '', /__puus=fresh_puus_token/);
+  assert.match(mp4.cookie || '', /Video-Auth=video_auth_sig_99/);
+});

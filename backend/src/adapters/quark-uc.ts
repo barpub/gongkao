@@ -22,6 +22,35 @@ const linkSchema = z.object({ data: z.union([link, z.array(link).min(1)]) });
 const QUARK_PC_API = 'https://drive-pc.quark.cn';
 const QUARK_TEMP_DIR_NAME = 'kaogong_stream_cache';
 
+function mergeSetCookies(baseCookie: string, setCookies: string[]): string {
+  if (!setCookies.length) return baseCookie;
+  const jar = new Map<string, string>();
+  for (const part of baseCookie.split(';')) {
+    const idx = part.indexOf('=');
+    if (idx > 0) {
+      const k = part.slice(0, idx).trim();
+      if (k) jar.set(k, part.slice(idx + 1).trim());
+    }
+  }
+  for (const raw of setCookies) {
+    const pair = raw.split(';')[0] || '';
+    const idx = pair.indexOf('=');
+    if (idx > 0) {
+      const k = pair.slice(0, idx).trim();
+      if (k) jar.set(k, pair.slice(idx + 1).trim());
+    }
+  }
+  return [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+}
+
+function readSetCookies(headers: Headers): string[] {
+  if (typeof headers.getSetCookie === 'function') {
+    return headers.getSetCookie();
+  }
+  const single = headers.get('set-cookie');
+  return single ? [single] : [];
+}
+
 abstract class CloudDriveAdapter extends BaseShareAdapter {
   protected abstract readonly api: string;
   protected abstract readonly publicApi: string;
@@ -293,6 +322,7 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
 
   private async fetchPlayList(fid: string): Promise<{
     code?: number;
+    playCookie: string;
     list: Array<{
       resolution?: string;
       video_info?: { url?: string; format?: string; success?: boolean };
@@ -308,6 +338,9 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
       }),
       signal: AbortSignal.timeout(12_000),
     });
+    // Quark's v2/play rotates __puus and issues a required Video-Auth cookie via Set-Cookie.
+    // Without forwarding these cookies, Quark's video CDN rejects playback with HTTP 412.
+    const playCookie = mergeSetCookies(this.currentCookie(), readSetCookies(res.headers));
     const json = (await res.json().catch(() => ({}))) as {
       code?: number;
       data?: {
@@ -319,6 +352,7 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
     };
     return {
       code: json.code,
+      playCookie,
       list: (json.data?.video_list || []).filter(v => v.video_info?.url && v.video_info?.success !== false),
     };
   }
@@ -327,7 +361,7 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
     fid: string,
     qualityOverride?: BaiduM3u8Quality,
   ): Promise<{ playlist?: M3u8Playlist; existsInOwnDrive: boolean }> {
-    const { code, list } = await this.fetchPlayList(fid);
+    const { code, list, playCookie } = await this.fetchPlayList(fid);
     const existsInOwnDrive = code === 0;
     const m3u8Items = list.filter(v => v.video_info?.format === 'm3u8');
     if (!m3u8Items.length) return { existsInOwnDrive };
@@ -354,7 +388,7 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
       headers: {
         'User-Agent': browserAgent,
         Referer: this.referer,
-        Cookie: this.currentCookie(),
+        Cookie: playCookie,
       },
       signal: AbortSignal.timeout(20_000),
     });
@@ -367,13 +401,13 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
         playlist: text,
         baseUrl: m3u8Url,
         referer: this.referer,
-        cookie: this.currentCookie(),
+        cookie: playCookie,
       },
     };
   }
 
   private async requestPlayMp4(fid: string): Promise<StreamTarget | null> {
-    const { code, list } = await this.fetchPlayList(fid);
+    const { code, list, playCookie } = await this.fetchPlayList(fid);
     if (code !== 0) return null;
     const mp4Items = list.filter(v => v.video_info?.format !== 'm3u8');
     if (!mp4Items.length) return null;
@@ -389,7 +423,7 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
     return {
       url: picked.video_info!.url!,
       referer: this.referer,
-      cookie: this.currentCookie(),
+      cookie: playCookie,
     };
   }
 
@@ -400,13 +434,14 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
       body: JSON.stringify({ fids: [fid] }),
       signal: AbortSignal.timeout(12_000),
     });
+    const dlCookie = mergeSetCookies(this.currentCookie(), readSetCookies(dlRes.headers));
     const dlJson = (await dlRes.json().catch(() => ({}))) as {
       code?: number;
       data?: Array<{ download_url?: string }>;
     };
     const dlUrl = dlJson.code === 0 ? dlJson.data?.[0]?.download_url : undefined;
     if (!dlUrl) return null;
-    return { url: dlUrl, referer: this.referer, cookie: this.currentCookie() };
+    return { url: dlUrl, referer: this.referer, cookie: dlCookie };
   }
 
   async resolveM3u8(source: SourceConfig, file: RemoteFile, qualityOverride?: BaiduM3u8Quality): Promise<M3u8Playlist> {
