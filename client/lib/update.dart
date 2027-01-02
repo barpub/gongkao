@@ -26,6 +26,28 @@ class AppUpdate {
   final int buildNumber, size;
 }
 
+class UpdateProgress {
+  const UpdateProgress({
+    required this.receivedBytes,
+    required this.totalBytes,
+    required this.bytesPerSecond,
+    this.verifying = false,
+  });
+
+  final int receivedBytes, totalBytes;
+  final double bytesPerSecond;
+  final bool verifying;
+
+  double? get fraction =>
+      totalBytes > 0 ? (receivedBytes / totalBytes).clamp(0.0, 1.0) : null;
+
+  int get percent => fraction == null ? 0 : (fraction! * 100).round();
+}
+
+class UpdateCancelled implements Exception {
+  const UpdateCancelled();
+}
+
 class UpdateService {
   static const _channel = MethodChannel('kaogong/update');
 
@@ -70,7 +92,11 @@ class UpdateService {
         : 'android-arm';
   }
 
-  static Future<void> install(AppUpdate update) async {
+  static Future<void> install(
+    AppUpdate update, {
+    void Function(UpdateProgress progress)? onProgress,
+    bool Function()? isCancelled,
+  }) async {
     final directory = await getTemporaryDirectory();
     final extension = Platform.isAndroid ? 'apk' : 'deb';
     final file = File(
@@ -79,24 +105,68 @@ class UpdateService {
     final client = HttpClient()
       ..connectionTimeout = const Duration(seconds: 15);
     try {
+      onProgress?.call(
+        UpdateProgress(
+          receivedBytes: 0,
+          totalBytes: update.size,
+          bytesPerSecond: 0,
+        ),
+      );
       final request = await client.getUrl(Uri.parse(update.url));
       request.followRedirects = false;
       final response = await request.close().timeout(
-        const Duration(minutes: 2),
+        const Duration(minutes: 5),
       );
       if (response.statusCode != HttpStatus.ok) {
         throw const SiteError('下载新版本失败，请稍后重试');
       }
+      final totalBytes = response.contentLength > 0
+          ? response.contentLength
+          : update.size;
+      var receivedBytes = 0;
+      final stopwatch = Stopwatch()..start();
+      var lastEmitMs = -1000;
       final output = file.openWrite();
       try {
         await for (final chunk in response) {
+          if (isCancelled?.call() == true) {
+            throw const UpdateCancelled();
+          }
           output.add(chunk);
+          receivedBytes += chunk.length;
+          final elapsedMs = stopwatch.elapsedMilliseconds;
+          if (elapsedMs - lastEmitMs >= 100 || receivedBytes >= totalBytes) {
+            lastEmitMs = elapsedMs;
+            final speed = elapsedMs > 0
+                ? receivedBytes * 1000.0 / elapsedMs
+                : 0.0;
+            onProgress?.call(
+              UpdateProgress(
+                receivedBytes: receivedBytes,
+                totalBytes: totalBytes,
+                bytesPerSecond: speed,
+              ),
+            );
+          }
         }
+        await output.flush();
       } finally {
         await output.close();
       }
-      if (sha256.convert(await file.readAsBytes()).toString() !=
-          update.sha256) {
+      if (isCancelled?.call() == true) {
+        await file.delete().catchError((_) => file);
+        throw const UpdateCancelled();
+      }
+      onProgress?.call(
+        UpdateProgress(
+          receivedBytes: receivedBytes,
+          totalBytes: totalBytes,
+          bytesPerSecond: 0,
+          verifying: true,
+        ),
+      );
+      final digest = await sha256.bind(file.openRead()).first;
+      if (digest.toString() != update.sha256) {
         await file.delete().catchError((_) => file);
         throw const SiteError('新版本校验失败，安装已取消');
       }
@@ -112,11 +182,16 @@ class UpdateService {
         return;
       }
       throw const SiteError('当前系统没有可用的安装器');
+    } on UpdateCancelled {
+      await file.delete().catchError((_) => file);
+      rethrow;
     } on SiteError {
       rethrow;
     } on TimeoutException {
+      await file.delete().catchError((_) => file);
       throw const SiteError('下载新版本超时，请稍后重试');
     } on SocketException {
+      await file.delete().catchError((_) => file);
       throw const SiteError('无法下载新版本，请检查网络');
     } finally {
       client.close(force: true);

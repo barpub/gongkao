@@ -165,75 +165,168 @@ class _StudyHomeState extends State<StudyHome> {
     }
   }
 
+  String _formatSize(int bytes) {
+    if (bytes >= 1024 * 1024) {
+      return '${(bytes / 1024 / 1024).toStringAsFixed(1)} MB';
+    }
+    if (bytes >= 1024) {
+      return '${(bytes / 1024).toStringAsFixed(0)} KB';
+    }
+    return '$bytes B';
+  }
+
+  String _formatSpeed(double bytesPerSec) {
+    if (bytesPerSec >= 1024 * 1024) {
+      return '${(bytesPerSec / 1024 / 1024).toStringAsFixed(1)} MB/s';
+    }
+    if (bytesPerSec >= 1024) {
+      return '${(bytesPerSec / 1024).toStringAsFixed(0)} KB/s';
+    }
+    return '';
+  }
+
   Future<void> showUpdateDialog(AppUpdate next) async {
     if (!mounted) return;
+    UpdateProgress? progress;
+    var cancelled = false;
     await showDialog<void>(
       context: context,
       barrierDismissible: false,
       builder: (dialogContext) => StatefulBuilder(
-        builder: (dialogContext, setDialogState) => PopScope(
-          canPop: !installingUpdate,
-          child: AlertDialog(
-            title: const Text('发现新版本'),
-            content: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(
-                  '公考智学站 ${next.version} 已发布，下载大小约 ${(next.size / 1024 / 1024).toStringAsFixed(1)} MB。',
-                ),
-                const SizedBox(height: 8),
-                const Text(
-                  '支持全屏分栏边看边刷题与小屏刷题，体验更流畅。',
-                  style: TextStyle(color: muted, fontSize: 13),
-                ),
-                if (installingUpdate) ...[
-                  const SizedBox(height: 14),
-                  const LinearProgressIndicator(),
-                  const SizedBox(height: 6),
-                  const Text(
-                    '正在下载并校验安装包，请稍候…',
-                    style: TextStyle(color: ocean, fontSize: 12),
+        builder: (dialogContext, setDialogState) {
+          final pct = progress?.percent ?? 0;
+          final speedText = progress == null
+              ? ''
+              : _formatSpeed(progress!.bytesPerSecond);
+          return PopScope(
+            canPop: !installingUpdate,
+            child: AlertDialog(
+              title: const Text('发现新版本'),
+              content: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    '公考智学站 ${next.version} 已发布，下载大小约 ${_formatSize(next.size)}。',
                   ),
+                  const SizedBox(height: 8),
+                  const Text(
+                    '支持全屏分栏刷题、夸克高清原画切换与下载进度显示。',
+                    style: TextStyle(color: muted, fontSize: 13),
+                  ),
+                  if (installingUpdate) ...[
+                    const SizedBox(height: 16),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(6),
+                      child: LinearProgressIndicator(
+                        minHeight: 8,
+                        value: progress == null || progress!.verifying
+                            ? null
+                            : progress!.fraction,
+                        backgroundColor: const Color(0xffe6eef3),
+                        color: ocean,
+                      ),
+                    ),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        Expanded(
+                          child: Text(
+                            progress == null
+                                ? '正在连接下载服务器…'
+                                : progress!.verifying
+                                ? '下载完成，正在校验安装包完整性…'
+                                : progress!.receivedBytes <= 0
+                                ? '正在连接下载服务器…'
+                                : [
+                                    '${_formatSize(progress!.receivedBytes)} / ${_formatSize(progress!.totalBytes)}',
+                                    if (speedText.isNotEmpty) speedText,
+                                  ].join(' · '),
+                            style: const TextStyle(color: ocean, fontSize: 12),
+                          ),
+                        ),
+                        if (progress != null && !progress!.verifying)
+                          Text(
+                            '$pct%',
+                            style: const TextStyle(
+                              color: ink,
+                              fontSize: 12,
+                              fontWeight: FontWeight.bold,
+                            ),
+                          ),
+                      ],
+                    ),
+                  ],
                 ],
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () {
+                    if (installingUpdate) {
+                      cancelled = true;
+                    } else {
+                      Navigator.pop(dialogContext);
+                    }
+                  },
+                  child: Text(installingUpdate ? '取消下载' : '稍后更新'),
+                ),
+                FilledButton(
+                  onPressed: installingUpdate
+                      ? null
+                      : () async {
+                          cancelled = false;
+                          progress = UpdateProgress(
+                            receivedBytes: 0,
+                            totalBytes: next.size,
+                            bytesPerSecond: 0,
+                          );
+                          setState(() => installingUpdate = true);
+                          setDialogState(() {});
+                          try {
+                            await UpdateService.install(
+                              next,
+                              isCancelled: () => cancelled,
+                              onProgress: (p) {
+                                progress = p;
+                                if (dialogContext.mounted) setDialogState(() {});
+                              },
+                            );
+                            if (mounted) {
+                              notice(
+                                context,
+                                Platform.isAndroid ? '安装确认窗口已打开' : '系统安装器已打开',
+                              );
+                            }
+                            if (dialogContext.mounted) {
+                              Navigator.pop(dialogContext);
+                            }
+                          } on UpdateCancelled {
+                            if (mounted) notice(context, '已取消更新下载');
+                            if (dialogContext.mounted) {
+                              Navigator.pop(dialogContext);
+                            }
+                          } on SiteError catch (error) {
+                            if (mounted) notice(context, error.message);
+                          } finally {
+                            progress = null;
+                            if (mounted) {
+                              setState(() => installingUpdate = false);
+                            }
+                            if (dialogContext.mounted) setDialogState(() {});
+                          }
+                        },
+                  child: Text(
+                    !installingUpdate
+                        ? '立即更新'
+                        : progress?.verifying == true
+                        ? '校验中…'
+                        : '下载中 $pct%',
+                  ),
+                ),
               ],
             ),
-            actions: [
-              TextButton(
-                onPressed: installingUpdate
-                    ? null
-                    : () => Navigator.pop(dialogContext),
-                child: const Text('稍后更新'),
-              ),
-              FilledButton(
-                onPressed: installingUpdate
-                    ? null
-                    : () async {
-                        setState(() => installingUpdate = true);
-                        setDialogState(() {});
-                        try {
-                          await UpdateService.install(next);
-                          if (mounted) {
-                            notice(
-                              context,
-                              Platform.isAndroid ? '安装确认窗口已打开' : '系统安装器已打开',
-                            );
-                          }
-                          if (dialogContext.mounted) {
-                            Navigator.pop(dialogContext);
-                          }
-                        } on SiteError catch (error) {
-                          if (mounted) notice(context, error.message);
-                        } finally {
-                          if (mounted) setState(() => installingUpdate = false);
-                          if (dialogContext.mounted) setDialogState(() {});
-                        }
-                      },
-                child: Text(installingUpdate ? '正在下载…' : '立即更新'),
-              ),
-            ],
-          ),
-        ),
+          );
+        },
       ),
     );
   }
