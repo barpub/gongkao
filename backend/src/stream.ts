@@ -16,7 +16,7 @@ import { type DeepLinkResolver, folderOfFilePath } from './deep-link.js';
 import { buildProviderDeepLink } from './handout-matcher.js';
 import { ApiError, byId, bySource, findEpisode, sha256, type CatalogEntry, type RemoteFile } from './model.js';
 import type { JsonStore } from './store.js';
-import type { BaiduM3u8Quality, CloudProvider, StreamInfo } from './types.js';
+import type { BaiduM3u8Quality, CloudProvider, StreamInfo, StreamQualityOption } from './types.js';
 
 const ALLOWED_M3U8_QUALITIES = new Set<BaiduM3u8Quality>([
   'M3U8_AUTO_360',
@@ -590,18 +590,23 @@ export class StreamProxy {
     this.rateByIp.set(ip, hits);
   }
 
-  private async link(entry: CatalogEntry, file: RemoteFile, expired?: StreamTarget): Promise<StreamTarget> {
+  private async link(
+    entry: CatalogEntry,
+    file: RemoteFile,
+    expired?: StreamTarget,
+    quality?: BaiduM3u8Quality,
+  ): Promise<StreamTarget> {
     const { source } = entry;
     const version = fileVersion(entry, file);
-    const key = `${source.id}/${version}/${file.id}`;
+    const key = `${source.id}/${version}/${file.id}/${quality || 'default'}`;
     const saved = this.cache.get(key);
     if (saved && saved.expires > Date.now()) {
       const target = await saved.target;
       if (target !== expired) return target;
-      if (saved !== this.cache.get(key)) return this.link(entry, file);
+      if (saved !== this.cache.get(key)) return this.link(entry, file, undefined, quality);
     }
     if (this.cache.size >= 256) this.cache.delete(this.cache.keys().next().value!);
-    const target = this.adapters[source.provider].resolveStreamUrl(source, file).then(value => {
+    const target = this.adapters[source.provider].resolveStreamUrl(source, file, quality).then(value => {
       checkDestination(value.url, this.allow);
       return value;
     });
@@ -612,6 +617,24 @@ export class StreamProxy {
       if (this.cache.get(key)?.target === target) this.cache.delete(key);
       throw error;
     }
+  }
+
+  private async buildAvailableQualities(
+    source: CatalogEntry['source'],
+    file: RemoteFile,
+    hlsPath: string,
+    proxyPath: string,
+  ): Promise<StreamQualityOption[]> {
+    const adapter = this.adapters[source.provider];
+    if (!adapter.listQualities) return [];
+    const raw = await adapter.listQualities(source, file).catch(() => []);
+    return raw.map(opt => ({
+      ...opt,
+      streamUrl:
+        opt.format === 'hls'
+          ? `${hlsPath}&quality=${encodeURIComponent(opt.id)}`
+          : `${proxyPath}&quality=${encodeURIComponent(opt.id)}`,
+    }));
   }
 
   async info(courseId: string, episodeId: string, req?: Request): Promise<StreamInfo> {
@@ -671,12 +694,18 @@ export class StreamProxy {
       // 2a. Baidu & Quark official M3U8 playlist (low-bitrate HLS + adaptive quality switching, zero local disk).
       if (canM3u8) {
         try {
-          await this.fetchM3u8(entry, file, parseRequestedQuality(req?.query.quality));
+          const playlist = await this.fetchM3u8(entry, file, parseRequestedQuality(req?.query.quality));
+          const availableQualities = await this.buildAvailableQualities(source, file, hlsPath, proxyPath);
+          const hdMp4Url =
+            availableQualities.find(q => q.format === 'mp4')?.streamUrl ??
+            (source.provider === 'quark' ? proxyPath : undefined);
           return {
             mode: 'hls_m3u8',
             streamUrl: hlsPath,
             fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
-            ...(source.provider === 'quark' ? { hdMp4StreamUrl: proxyPath } : {}),
+            ...(hdMp4Url ? { hdMp4StreamUrl: hdMp4Url } : {}),
+            ...(playlist.actualQuality ? { actualQuality: playlist.actualQuality } : {}),
+            ...(availableQualities.length ? { availableQualities } : {}),
             shareDeepUrl,
             extractCode: source.extractCode,
             provider: source.provider,
@@ -701,11 +730,13 @@ export class StreamProxy {
       if (openlistEnabled) {
         try {
           const target = await this.link(entry, file);
+          const availableQualities = await this.buildAvailableQualities(source, file, hlsPath, proxyPath);
           if (/\.m3u8(?:\?|$)/i.test(target.url)) {
             return {
               mode: 'hls_m3u8',
               streamUrl: hlsPath,
               fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
+              ...(availableQualities.length ? { availableQualities } : {}),
               shareDeepUrl,
               extractCode: source.extractCode,
               provider: source.provider,
@@ -721,6 +752,7 @@ export class StreamProxy {
               mode: 'direct_url',
               streamUrl: target.url,
               fallbackProxyStreamUrl: proxyPath,
+              ...(availableQualities.length ? { availableQualities } : {}),
               shareDeepUrl,
               extractCode: source.extractCode,
               provider: source.provider,
@@ -734,6 +766,7 @@ export class StreamProxy {
           return {
             mode: 'proxy_stream',
             streamUrl: proxyPath,
+            ...(availableQualities.length ? { availableQualities } : {}),
             shareDeepUrl,
             extractCode: source.extractCode,
             provider: source.provider,
@@ -752,11 +785,13 @@ export class StreamProxy {
       if (source.provider !== 'baidu' && canStream) {
         try {
           const target = await this.link(entry, file);
+          const availableQualities = await this.buildAvailableQualities(source, file, hlsPath, proxyPath);
           if (/\.m3u8(?:\?|$)/i.test(target.url)) {
             return {
               mode: 'hls_m3u8',
               streamUrl: hlsPath,
               fallbackProxyStreamUrl: `${hlsPath}&proxySegments=1`,
+              ...(availableQualities.length ? { availableQualities } : {}),
               shareDeepUrl,
               extractCode: source.extractCode,
               provider: source.provider,
@@ -771,6 +806,7 @@ export class StreamProxy {
             return {
               mode: 'proxy_stream',
               streamUrl: proxyPath,
+              ...(availableQualities.length ? { availableQualities } : {}),
               shareDeepUrl,
               extractCode: source.extractCode,
               provider: source.provider,
@@ -918,6 +954,7 @@ export class StreamProxy {
       this.schedulePrefetch(playlistKey, -1);
     }
     const raw = Buffer.from(body, 'utf8');
+    const actualQualityHeader = playlist.actualQuality ? { 'X-Actual-Quality': playlist.actualQuality } : {};
     const acceptGzip = String(req.headers['accept-encoding'] || '').includes('gzip');
     if (acceptGzip && raw.length >= 1024) {
       const gz = await gzipAsync(raw, { level: 3 });
@@ -930,6 +967,7 @@ export class StreamProxy {
           'Vary': 'Accept-Encoding',
           'Cache-Control': 'private, no-store',
           'X-Accel-Buffering': 'no',
+          ...actualQualityHeader,
         })
         .send(gz);
       return;
@@ -940,6 +978,7 @@ export class StreamProxy {
         'Content-Type': 'application/vnd.apple.mpegurl; charset=utf-8',
         'Cache-Control': 'private, no-store',
         'X-Accel-Buffering': 'no',
+        ...actualQualityHeader,
       })
       .send(body);
   }
@@ -1010,7 +1049,13 @@ export class StreamProxy {
 
   async pipe(req: Request, res: Response) {
     this.checkRate(req);
-    if (Object.keys(req.query).some(key => key !== 'v')) throw new ApiError(400, '代理仅支持已登记的选集');
+    if (Object.keys(req.query).some(key => key !== 'v' && key !== 'quality')) {
+      throw new ApiError(400, '代理仅支持已登记的选集');
+    }
+    const requestedQuality = req.query.quality !== undefined ? parseRequestedQuality(req.query.quality) : undefined;
+    if (req.query.quality !== undefined && !requestedQuality) {
+      throw new ApiError(400, '无效的清晰度参数');
+    }
     const entry = bySource(this.store.data, String(req.params.sourceId));
     const file = byId(entry.files, String(req.params.remoteFileId), '远端文件');
     const expectedV = fileVersion(entry, file);
@@ -1030,18 +1075,18 @@ export class StreamProxy {
     res.once('close', abort);
     let upstream: IncomingMessage | undefined;
     try {
-      const target = await this.link(entry, file);
+      const target = await this.link(entry, file, undefined, requestedQuality);
       try {
         upstream = await openStream(target, req, controller.signal, this.allow);
       } catch (err) {
         if (controller.signal.aborted || err instanceof ApiError) throw err;
         // Transient CDN edge timeout/reset (e.g. blackholed overseas edge IP): retry once with a fresh upstream link
-        const fresh = await this.link(entry, file, target);
+        const fresh = await this.link(entry, file, target, requestedQuality);
         upstream = await openStream(fresh, req, controller.signal, this.allow);
       }
       if ([401, 403, 410, 412].includes(upstream.statusCode ?? 0)) {
         upstream.destroy();
-        const fresh = await this.link(entry, file, target);
+        const fresh = await this.link(entry, file, target, requestedQuality);
         upstream = await openStream(fresh, req, controller.signal, this.allow);
       }
       const body = applyResponseHeaders(upstream, res, range);

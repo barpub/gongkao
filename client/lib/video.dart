@@ -260,12 +260,17 @@ class LessonVideoState extends State<LessonVideo> with WidgetsBindingObserver {
     }
     setState(() => _failure = null);
     try {
-      final address = playbackUri(widget.api, info, _quality, proxy: _proxy);
+      final target = resolvePlayback(
+        widget.api,
+        info,
+        _quality,
+        proxy: _proxy,
+      );
       final android = _android;
       if (android != null) {
         await android.open(
-          address,
-          hls: info['mode'] == 'hls_m3u8',
+          target.uri,
+          hls: target.hls,
           seconds: _seconds,
           play: play,
           rate: _rate,
@@ -275,7 +280,10 @@ class LessonVideoState extends State<LessonVideo> with WidgetsBindingObserver {
       }
       if (player == null) return;
       final start = _seconds > 0 ? Duration(seconds: _seconds) : null;
-      await player.open(Media(address.toString(), start: start), play: play);
+      await player.open(
+        Media(target.uri.toString(), start: start),
+        play: play,
+      );
       if (mounted && generation == _generation) await player.setRate(_rate);
     } catch (_) {
       if (mounted && generation == _generation) _handleFailure();
@@ -294,7 +302,9 @@ class LessonVideoState extends State<LessonVideo> with WidgetsBindingObserver {
       _failureTimer = null;
       if (!mounted || _seconds > before || _info == null) return;
       final info = _info!;
+      final dynamicOpts = streamQualities(info);
       final canProxy =
+          dynamicOpts.isEmpty &&
           !_proxy &&
           info.text('fallbackProxyStreamUrl').isNotEmpty &&
           playbackUri(widget.api, info, _quality) !=
@@ -302,8 +312,12 @@ class LessonVideoState extends State<LessonVideo> with WidgetsBindingObserver {
       if (canProxy) {
         _proxy = true;
         _open(play: true);
+      } else if (dynamicOpts.length > 1 &&
+          _quality > dynamicOpts.last.qualityValue) {
+        setState(() => _quality = dynamicOpts.last.qualityValue);
+        _open(play: true);
       } else if (info['mode'] == 'hls_m3u8' && _quality > 360) {
-        _quality = 360;
+        setState(() => _quality = 360);
         _open(play: true);
       } else {
         pause();
@@ -484,31 +498,54 @@ class LessonVideoState extends State<LessonVideo> with WidgetsBindingObserver {
                     ),
                   ),
                 ),
-                if (_info!['mode'] == 'hls_m3u8')
-                  PopupMenuButton<int>(
-                    tooltip: '画质',
-                    itemBuilder: (_) => [
-                      for (final quality in [360, 480, 720, 1080])
-                        PopupMenuItem(
-                          value: quality,
-                          child: Text('${quality}P'),
+                if (_info!['mode'] == 'hls_m3u8' ||
+                    streamQualities(_info!).length > 1)
+                  Builder(
+                    builder: (context) {
+                      final options = streamQualities(_info!);
+                      final currentTarget = resolvePlayback(
+                        widget.api,
+                        _info!,
+                        _quality,
+                        proxy: _proxy,
+                      );
+                      return PopupMenuButton<int>(
+                        tooltip: '画质',
+                        itemBuilder: (_) => options.isNotEmpty
+                            ? [
+                                for (final opt in options)
+                                  PopupMenuItem(
+                                    value: opt.qualityValue,
+                                    child: Text(opt.label),
+                                  ),
+                              ]
+                            : [
+                                for (final quality in [360, 480, 720, 1080])
+                                  PopupMenuItem(
+                                    value: quality,
+                                    child: Text('${quality}P'),
+                                  ),
+                              ],
+                        onSelected: (quality) {
+                          if (quality == _quality) return;
+                          setState(() => _quality = quality);
+                          _open(play: _playing);
+                        },
+                        child: Padding(
+                          padding: const EdgeInsets.symmetric(
+                            horizontal: 10,
+                            vertical: 8,
+                          ),
+                          child: Text(
+                            currentTarget.shortLabel,
+                            style: const TextStyle(
+                              color: Colors.lightBlueAccent,
+                              fontSize: 13,
+                            ),
+                          ),
                         ),
-                    ],
-                    onSelected: (quality) {
-                      if (quality == _quality) return;
-                      _quality = quality;
-                      _open(play: _playing);
+                      );
                     },
-                    child: Padding(
-                      padding: const EdgeInsets.symmetric(
-                        horizontal: 12,
-                        vertical: 8,
-                      ),
-                      child: Text(
-                        '${_quality}P',
-                        style: const TextStyle(color: Colors.lightBlueAccent),
-                      ),
-                    ),
                   ),
                 TextButton.icon(
                   style: TextButton.styleFrom(

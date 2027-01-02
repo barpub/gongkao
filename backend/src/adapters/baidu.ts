@@ -197,6 +197,7 @@ export class BaiduShareAdapter extends BaseShareAdapter {
     endpoint: string,
     query: URLSearchParams,
     headers: Record<string, string>,
+    actualQuality?: BaiduM3u8Quality,
   ): Promise<{ playlist?: M3u8Playlist; errno?: number; errmsg?: string }> {
     const fetchOnce = async () => {
       const url = `${endpoint}?${query.toString()}`;
@@ -217,6 +218,7 @@ export class BaiduShareAdapter extends BaseShareAdapter {
           baseUrl: attempt.url,
           referer: headers.Referer,
           cookie: headers.Cookie,
+          actualQuality,
         },
       };
     }
@@ -234,6 +236,7 @@ export class BaiduShareAdapter extends BaseShareAdapter {
               baseUrl: attempt.url,
               referer: headers.Referer,
               cookie: headers.Cookie,
+              actualQuality,
             },
           };
         }
@@ -288,6 +291,7 @@ export class BaiduShareAdapter extends BaseShareAdapter {
             'https://pan.baidu.com/api/streaming',
             query,
             { Cookie: netdiskCookie, Referer: 'https://pan.baidu.com/disk/main' },
+            type,
           );
           if (result.playlist) {
             this.runtime?.clearAuthError();
@@ -355,7 +359,7 @@ export class BaiduShareAdapter extends BaseShareAdapter {
       });
       if (ctx.sign) query.set('sign', ctx.sign);
       if (ctx.timestamp) query.set('timestamp', ctx.timestamp);
-      const result = await this.requestM3u8Endpoint(`${ctx.origin}/share/streaming`, query, ctx.headers);
+      const result = await this.requestM3u8Endpoint(`${ctx.origin}/share/streaming`, query, ctx.headers, type);
       if (result.playlist) {
         this.runtime?.clearAuthError();
         return result.playlist;

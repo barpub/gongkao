@@ -70,6 +70,16 @@ export interface M3u8Playlist {
   baseUrl: string;
   referer?: string;
   cookie?: string;
+  actualQuality?: BaiduM3u8Quality;
+}
+
+export interface AdapterQualityOption {
+  id: BaiduM3u8Quality;
+  label: string;
+  shortLabel: string;
+  width?: number;
+  height?: number;
+  format: 'hls' | 'mp4';
 }
 
 export interface ShareProviderAdapter {
@@ -78,7 +88,8 @@ export interface ShareProviderAdapter {
   canM3u8?(source: SourceConfig): boolean;
   checkShareAlive?(source: SourceConfig): Promise<{ alive: boolean; reason?: string }>;
   listFiles(source: SourceConfig, fallback: RemoteFile[]): Promise<Directory>;
-  resolveStreamUrl(source: SourceConfig, file: RemoteFile): Promise<StreamTarget>;
+  listQualities?(source: SourceConfig, file: RemoteFile): Promise<AdapterQualityOption[]>;
+  resolveStreamUrl(source: SourceConfig, file: RemoteFile, qualityOverride?: BaiduM3u8Quality): Promise<StreamTarget>;
   resolveM3u8?(source: SourceConfig, file: RemoteFile, qualityOverride?: BaiduM3u8Quality): Promise<M3u8Playlist>;
   transferLink(link?: Pick<HandoutLink, 'url' | 'extractCode'>): HandoutLink;
 }

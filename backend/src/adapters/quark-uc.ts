@@ -3,7 +3,7 @@ import { ApiError, type RemoteFile } from '../model.js';
 import type { BaiduM3u8Quality } from '../types.js';
 import { BaseShareAdapter, type NativeItem, type ShareSession } from './base.js';
 import { browserAgent, fileSize, modified, readJson, remoteId } from './metadata.js';
-import { parseShareUrl, type M3u8Playlist, type SourceConfig, type StreamTarget } from './share.js';
+import { parseShareUrl, type AdapterQualityOption, type M3u8Playlist, type SourceConfig, type StreamTarget } from './share.js';
 
 const tokenSchema = z.object({ data: z.object({ stoken: z.string().min(1) }) });
 const detailSchema = z.object({
@@ -138,6 +138,20 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
 
   private tempDirCache?: { cookieKey: string; fid: string; expiresAt: number };
   private savedFidCache = new Map<string, { fid: string; expiresAt: number }>();
+  private playListCache = new Map<
+    string,
+    {
+      expiresAt: number;
+      result: {
+        code?: number;
+        playCookie: string;
+        list: Array<{
+          resolution?: string;
+          video_info?: { url?: string; format?: string; width?: number; height?: number; size?: number; success?: boolean };
+        }>;
+      };
+    }
+  >();
 
   canM3u8(source: SourceConfig): boolean {
     const parsed = parseShareUrl(source.shareUrl, this.provider);
@@ -320,14 +334,21 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
     return /__pus=|__puus=/.test(ck);
   }
 
-  private async fetchPlayList(fid: string): Promise<{
+  private async fetchPlayList(fid: string, bypassCache = false): Promise<{
     code?: number;
     playCookie: string;
     list: Array<{
       resolution?: string;
-      video_info?: { url?: string; format?: string; success?: boolean };
+      video_info?: { url?: string; format?: string; width?: number; height?: number; size?: number; success?: boolean };
     }>;
   }> {
+    const cacheKey = `${this.currentCookie().slice(0, 48)}:${fid}`;
+    if (!bypassCache) {
+      const cached = this.playListCache.get(cacheKey);
+      if (cached && cached.expiresAt > Date.now()) {
+        return cached.result;
+      }
+    }
     const res = await fetch(`${QUARK_PC_API}/1/clouddrive/file/v2/play?pr=ucpro&fr=pc`, {
       method: 'POST',
       headers: this.quarkHeaders(),
@@ -346,15 +367,124 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
       data?: {
         video_list?: Array<{
           resolution?: string;
-          video_info?: { url?: string; format?: string; success?: boolean };
+          video_info?: { url?: string; format?: string; width?: number; height?: number; size?: number; success?: boolean };
         }>;
       };
     };
-    return {
+    const result = {
       code: json.code,
       playCookie,
       list: (json.data?.video_list || []).filter(v => v.video_info?.url && v.video_info?.success !== false),
     };
+    if (result.code === 0 && result.list.length > 0) {
+      if (this.playListCache.size > 120) this.playListCache.delete(this.playListCache.keys().next().value!);
+      this.playListCache.set(cacheKey, { result, expiresAt: Date.now() + 25_000 });
+    }
+    return result;
+  }
+
+  private static mapQuarkItemQualityId(
+    resolution?: string,
+    height?: number,
+  ): BaiduM3u8Quality {
+    const h = Number(height) || 0;
+    if (h > 0) {
+      if (h >= 900) return 'M3U8_AUTO_1080';
+      if (h >= 640) return 'M3U8_AUTO_720';
+      if (h >= 400) return 'M3U8_AUTO_480';
+      return 'M3U8_AUTO_360';
+    }
+    if (resolution === 'super') return 'M3U8_AUTO_1080';
+    if (resolution === 'high') return 'M3U8_AUTO_720';
+    if (resolution === 'normal') return 'M3U8_AUTO_480';
+    return 'M3U8_AUTO_360';
+  }
+
+  private static formatQuarkShortRes(resolution?: string, height?: number): string {
+    const h = Number(height) || 0;
+    if (h >= 1000) return '1080P';
+    if (h >= 700) return '720P';
+    if (h >= 500) return `${h}P`;
+    if (h >= 440) return '480P';
+    if (h > 0) return `${h}P`;
+    if (resolution === 'super') return '1080P';
+    if (resolution === 'high') return '720P';
+    if (resolution === 'normal') return '480P';
+    return '270P';
+  }
+
+  private static buildQualityOptions(
+    list: Array<{
+      resolution?: string;
+      video_info?: { url?: string; format?: string; width?: number; height?: number; size?: number; success?: boolean };
+    }>,
+  ): AdapterQualityOption[] {
+    if (!list.length) return [];
+    const sorted = [...list].sort((a, b) => {
+      const ha = Number(a.video_info?.height) || 0;
+      const hb = Number(b.video_info?.height) || 0;
+      if (hb !== ha) return hb - ha;
+      const rank = (r?: string) => (r === 'super' ? 4 : r === 'high' ? 3 : r === 'normal' ? 2 : 1);
+      return rank(b.resolution) - rank(a.resolution);
+    });
+
+    const maxHeight = Math.max(...sorted.map(i => Number(i.video_info?.height) || 0));
+    const usedIds = new Set<BaiduM3u8Quality>();
+    const allSlots: BaiduM3u8Quality[] = ['M3U8_AUTO_1080', 'M3U8_AUTO_720', 'M3U8_AUTO_480', 'M3U8_AUTO_360'];
+    const options: AdapterQualityOption[] = [];
+
+    for (const item of sorted) {
+      const vi = item.video_info;
+      if (!vi?.url) continue;
+      const format: 'hls' | 'mp4' = vi.format === 'm3u8' ? 'hls' : 'mp4';
+      const height = Number(vi.height) || undefined;
+      const width = Number(vi.width) || undefined;
+      let id = QuarkShareAdapter.mapQuarkItemQualityId(item.resolution, height);
+      if (usedIds.has(id)) {
+        const free = allSlots.find(slot => !usedIds.has(slot));
+        if (!free) continue;
+        id = free;
+      }
+      usedIds.add(id);
+      const shortRes = QuarkShareAdapter.formatQuarkShortRes(item.resolution, height);
+      const isHighestOriginal = format === 'mp4' && ((height || 0) >= maxHeight || options.length === 0);
+      const label =
+        format === 'hls'
+          ? `省流 ${shortRes}`
+          : isHighestOriginal
+            ? `原画 ${shortRes}`
+            : (height || 0) >= 480
+              ? `高清 ${shortRes}`
+              : `省流 ${shortRes}`;
+      options.push({
+        id,
+        label,
+        shortLabel: isHighestOriginal ? `原画·${shortRes}` : shortRes,
+        width,
+        height,
+        format,
+      });
+    }
+    return options;
+  }
+
+  async listQualities(source: SourceConfig, file: RemoteFile): Promise<AdapterQualityOption[]> {
+    if (!this.hasRealQuarkSession()) return [];
+    const isVideo = /\.(mp4|m4v|webm|mov|mkv|flv|ts|avi|wmv)$/i.test(file.name);
+    if (!isVideo) return [];
+    const direct = await this.fetchPlayList(file.id).catch(() => null);
+    if (direct && direct.code === 0 && direct.list.length > 0) {
+      return QuarkShareAdapter.buildQualityOptions(direct.list);
+    }
+    const { shareId } = parseShareUrl(source.shareUrl, this.provider);
+    const cachedSaved = this.savedFidCache.get(`${shareId}:${file.id}`);
+    if (cachedSaved && cachedSaved.expiresAt > Date.now()) {
+      const saved = await this.fetchPlayList(cachedSaved.fid).catch(() => null);
+      if (saved && saved.code === 0 && saved.list.length > 0) {
+        return QuarkShareAdapter.buildQualityOptions(saved.list);
+      }
+    }
+    return [];
   }
 
   private async requestPlayM3u8(
@@ -369,9 +499,9 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
     const q = qualityOverride ?? this.runtimeConfig?.baiduM3u8Quality ?? 'M3U8_AUTO_480';
     const prefOrder =
       q === 'M3U8_AUTO_1080'
-        ? ['high', 'super', 'normal', 'low']
+        ? ['super', 'high', 'normal', 'low']
         : q === 'M3U8_AUTO_720'
-          ? ['normal', 'low', 'high', 'super']
+          ? ['high', 'normal', 'super', 'low']
           : ['low', 'normal', 'high', 'super'];
 
     let picked = m3u8Items[0];
@@ -402,16 +532,39 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
         baseUrl: m3u8Url,
         referer: this.referer,
         cookie: playCookie,
+        actualQuality: QuarkShareAdapter.mapQuarkItemQualityId(picked.resolution, picked.video_info?.height),
       },
     };
   }
 
-  private async requestPlayMp4(fid: string): Promise<StreamTarget | null> {
+  private async requestPlayMp4(fid: string, qualityOverride?: BaiduM3u8Quality): Promise<StreamTarget | null> {
     const { code, list, playCookie } = await this.fetchPlayList(fid);
     if (code !== 0) return null;
     const mp4Items = list.filter(v => v.video_info?.format !== 'm3u8');
     if (!mp4Items.length) return null;
-    const prefOrder = ['super', 'high', 'normal', 'low'];
+    // Match exact mapped quality slot first (supports multi-MP4 Quark videos like 1080P/540P/270P),
+    // falling back to preference order when only 1 MP4 (original resolution) exists.
+    if (qualityOverride) {
+      const options = QuarkShareAdapter.buildQualityOptions(list);
+      const matchedOpt = options.find(o => o.id === qualityOverride && o.format === 'mp4');
+      if (matchedOpt) {
+        const exact = mp4Items.find(
+          v => (Number(v.video_info?.height) || undefined) === matchedOpt.height &&
+               (Number(v.video_info?.width) || undefined) === matchedOpt.width,
+        );
+        if (exact?.video_info?.url) {
+          return { url: exact.video_info.url, referer: this.referer, cookie: playCookie };
+        }
+      }
+    }
+    const prefOrder =
+      qualityOverride === 'M3U8_AUTO_360'
+        ? ['low', 'normal', 'high', 'super']
+        : qualityOverride === 'M3U8_AUTO_480'
+          ? ['normal', 'high', 'low', 'super']
+          : qualityOverride === 'M3U8_AUTO_720'
+            ? ['high', 'super', 'normal', 'low']
+            : ['super', 'high', 'normal', 'low'];
     let picked = mp4Items[0];
     for (const r of prefOrder) {
       const hit = mp4Items.find(v => v.resolution === r);
@@ -471,12 +624,12 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
     throw new ApiError(502, '夸克网盘暂未返回该视频的 M3U8 转码流');
   }
 
-  async resolveStreamUrl(source: SourceConfig, file: RemoteFile): Promise<StreamTarget> {
+  async resolveStreamUrl(source: SourceConfig, file: RemoteFile, qualityOverride?: BaiduM3u8Quality): Promise<StreamTarget> {
     // Fast own-drive path for real Quark sessions (handles both 800MB+ MP4 via v2/play and PDF handouts via file/download)
     if (this.hasRealQuarkSession()) {
       const isVideo = /\.(mp4|m4v|webm|mov|mkv|flv|ts|avi|wmv)$/i.test(file.name);
       if (isVideo) {
-        const mp4 = await this.requestPlayMp4(file.id).catch(() => null);
+        const mp4 = await this.requestPlayMp4(file.id, qualityOverride).catch(() => null);
         if (mp4) return mp4;
       } else {
         const directDl = await this.requestOwnDownloadUrl(file.id).catch(() => null);
@@ -492,7 +645,7 @@ export class QuarkShareAdapter extends CloudDriveAdapter {
       const ownFid = await this.ensureOwnDriveFid(source, file);
       const isVideo = /\.(mp4|m4v|webm|mov|mkv|flv|ts|avi|wmv)$/i.test(file.name);
       if (isVideo) {
-        const mp4 = await this.requestPlayMp4(ownFid).catch(() => null);
+        const mp4 = await this.requestPlayMp4(ownFid, qualityOverride).catch(() => null);
         if (mp4) return mp4;
       }
       const dl = await this.requestOwnDownloadUrl(ownFid).catch(() => null);

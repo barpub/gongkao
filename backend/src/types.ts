@@ -161,11 +161,23 @@ export interface ClientDownload {
   sha256?: string;
 }
 
+export interface StreamQualityOption {
+  id: BaiduM3u8Quality;
+  label: string;
+  shortLabel: string;
+  width?: number;
+  height?: number;
+  format: 'hls' | 'mp4';
+  streamUrl: string;
+}
+
 export interface StreamInfo {
   mode: 'hls_m3u8' | 'proxy_stream' | 'direct_url' | 'share_redirect' | 'demo_canvas';
   streamUrl: string;
   fallbackProxyStreamUrl?: string;
   hdMp4StreamUrl?: string;
+  actualQuality?: BaiduM3u8Quality;
+  availableQualities?: StreamQualityOption[];
   shareDeepUrl?: string;
   extractCode?: string;
   provider: CloudProvider;

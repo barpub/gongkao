@@ -258,4 +258,47 @@ test('夸克 v2/play 转发 Set-Cookie 中的 Video-Auth 与刷新后的 __puus 
   assert.equal(mp4.url, 'https://video-play-m4-zb.drive.quark.cn/v.mp4?auth_key=1');
   assert.match(mp4.cookie || '', /__puus=fresh_puus_token/);
   assert.match(mp4.cookie || '', /Video-Auth=video_auth_sig_99/);
+
+  const qualities = await adapters.quark.listQualities(src, file);
+  assert.equal(qualities.length, 2);
+  assert.equal(qualities[0].format, 'mp4');
+  assert.equal(qualities[1].format, 'hls');
+});
+
+test('夸克多档纯 MP4 视频按 qualityOverride 精准选择对应分辨率', async t => {
+  const realFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = realFetch; });
+
+  globalThis.fetch = async (input) => {
+    const href = String(input);
+    if (href.startsWith('https://drive-pc.quark.cn/1/clouddrive/file/v2/play')) {
+      return Response.json({
+        code: 0,
+        message: 'ok',
+        data: {
+          video_list: [
+            { resolution: 'super', video_info: { format: 'mp4', width: 1920, height: 1080, success: true, url: 'https://video-play.drive.quark.cn/1080.mp4' } },
+            { resolution: 'high', video_info: { format: 'mp4', width: 960, height: 540, success: true, url: 'https://video-play.drive.quark.cn/540.mp4' } },
+            { resolution: 'low', video_info: { format: 'mp4', width: 480, height: 270, success: true, url: 'https://video-play.drive.quark.cn/270.mp4' } },
+          ],
+        },
+      });
+    }
+    throw new Error(`Unexpected fetch: ${href}`);
+  };
+
+  const adapters = createAdapters({ QUARK_COOKIE: '__pus=ok; __puus=ok' });
+  const src = source('quark');
+  const file = { id: 'fid_multi_mp4', name: 'intro.mp4', size: 28000000, modifiedAt: '2027-01-02T00:00:00Z' };
+
+  const opts = await adapters.quark.listQualities(src, file);
+  assert.deepEqual(opts.map(o => [o.id, o.height, o.format]), [
+    ['M3U8_AUTO_1080', 1080, 'mp4'],
+    ['M3U8_AUTO_480', 540, 'mp4'],
+    ['M3U8_AUTO_360', 270, 'mp4'],
+  ]);
+
+  assert.equal((await adapters.quark.resolveStreamUrl(src, file, 'M3U8_AUTO_1080')).url, 'https://video-play.drive.quark.cn/1080.mp4');
+  assert.equal((await adapters.quark.resolveStreamUrl(src, file, 'M3U8_AUTO_480')).url, 'https://video-play.drive.quark.cn/540.mp4');
+  assert.equal((await adapters.quark.resolveStreamUrl(src, file, 'M3U8_AUTO_360')).url, 'https://video-play.drive.quark.cn/270.mp4');
 });

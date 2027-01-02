@@ -621,13 +621,48 @@ export const PlayerPage: React.FC = () => {
 
   const qualityModeRef = useRef<QualityMode>(qualityMode);
   qualityModeRef.current = qualityMode;
-  // 夸克网盘 M3U8 仅提供 480×270 低码率流，而原生 MP4 提供 720P/1080P 高清原画（清晰板书）
-  const useQuarkHdMp4 = Boolean(
-    streamInfo?.provider === 'quark' &&
-      streamInfo?.hdMp4StreamUrl &&
-      (activeQuality === 'M3U8_AUTO_720' || activeQuality === 'M3U8_AUTO_1080')
+
+  const dynamicQualities = useMemo(
+    () => streamInfo?.availableQualities || [],
+    [streamInfo?.availableQualities]
   );
-  const activeHlsPlayback = isHlsMode && !useQuarkHdMp4;
+
+  // 根据后端真实探测到的可用清晰度列表（夸克实测分辨率 + 格式）精准匹配当前播放档位
+  const selectedQualityOption = useMemo(() => {
+    if (dynamicQualities.length === 0) return undefined;
+    const hlsOpt = dynamicQualities.find((q) => q.format === 'hls');
+    const bestMp4Opt = dynamicQualities.find((q) => q.format === 'mp4');
+    const lowestOpt = dynamicQualities[dynamicQualities.length - 1];
+
+    if (qualityMode === 'auto') {
+      if (autoQuality === 'M3U8_AUTO_360') return hlsOpt || lowestOpt;
+      // 仅有 MP4（无 HLS）的短课默认直接放最高原画；有 HLS 的长课默认先放省流 HLS，点原画秒切真高清 MP4
+      return isHlsMode ? hlsOpt || bestMp4Opt || dynamicQualities[0] : bestMp4Opt || dynamicQualities[0];
+    }
+    const exact = dynamicQualities.find((q) => q.id === qualityMode);
+    if (exact) return exact;
+    if (qualityMode === 'M3U8_AUTO_1080' || qualityMode === 'M3U8_AUTO_720') {
+      return bestMp4Opt || dynamicQualities[0];
+    }
+    if (qualityMode === 'M3U8_AUTO_360') {
+      return lowestOpt;
+    }
+    return bestMp4Opt || hlsOpt || lowestOpt;
+  }, [dynamicQualities, qualityMode, autoQuality, isHlsMode]);
+
+  const activeDynamicMp4Url =
+    selectedQualityOption?.format === 'mp4'
+      ? selectedQualityOption.streamUrl
+      : streamInfo?.provider === 'quark' &&
+          streamInfo?.hdMp4StreamUrl &&
+          (activeQuality === 'M3U8_AUTO_720' || activeQuality === 'M3U8_AUTO_1080')
+        ? streamInfo.hdMp4StreamUrl
+        : undefined;
+
+  const useQuarkHdMp4 = Boolean(activeDynamicMp4Url);
+  const activeHlsPlayback = selectedQualityOption
+    ? selectedQualityOption.format === 'hls'
+    : isHlsMode && !useQuarkHdMp4;
 
   useEffect(() => {
     if (!activeHlsPlayback || Hls) return;
@@ -652,15 +687,21 @@ export const PlayerPage: React.FC = () => {
       if (nextMode === 'auto') {
         const picked = pickInitialAutoQuality();
         setAutoQuality(picked);
-        showToast(`已开启自动画质（当前 ${QUALITY_META[picked].label}，弱网自动降画质）`);
-      } else if (
-        streamInfo?.provider === 'quark' &&
-        streamInfo?.hdMp4StreamUrl &&
-        (nextMode === 'M3U8_AUTO_720' || nextMode === 'M3U8_AUTO_1080')
-      ) {
-        showToast(`已切换为 ${QUALITY_META[nextMode].label}（夸克高清原画 MP4，板书更清晰）`);
+        showToast(`已开启自动画质（弱网自动切换省流档）`);
       } else {
-        showToast(`已切换画质为 ${QUALITY_META[nextMode].label}`);
+        const dyn = dynamicQualities.find((q) => q.id === nextMode);
+        if (dyn) {
+          const resHint = dyn.width && dyn.height ? ` (${dyn.width}×${dyn.height})` : '';
+          showToast(`已切换为 ${dyn.label}${resHint}`);
+        } else if (
+          streamInfo?.provider === 'quark' &&
+          streamInfo?.hdMp4StreamUrl &&
+          (nextMode === 'M3U8_AUTO_720' || nextMode === 'M3U8_AUTO_1080')
+        ) {
+          showToast(`已切换为 ${QUALITY_META[nextMode].label}（夸克高清原画 MP4，板书更清晰）`);
+        } else {
+          showToast(`已切换画质为 ${QUALITY_META[nextMode].label}`);
+        }
       }
       try {
         window.localStorage.setItem(QUALITY_STORAGE_KEY, nextMode);
@@ -668,7 +709,7 @@ export const PlayerPage: React.FC = () => {
         // ignore storage errors
       }
     },
-    [showToast, streamInfo?.provider, streamInfo?.hdMp4StreamUrl]
+    [showToast, dynamicQualities, streamInfo?.provider, streamInfo?.hdMp4StreamUrl]
   );
 
   // 监听浏览器网络状态变化：弱网（2G/3G/省流模式）时自动降至极速 360P
@@ -922,14 +963,14 @@ export const PlayerPage: React.FC = () => {
     }
   }, [Hls, activeHlsPlayback, streamInfo, activeQuality, showToast]);
 
-  // 夸克高清 720P/1080P 原画 MP4 模式：在 hls.destroy() 之后挂载原生 MP4 流（严格尊重用户手动清晰度选择，绝不因首次加载索引头而误降画质）
+  // 夸克高清 / 多档原生 MP4 模式：在 hls.destroy() 之后挂载目标 MP4 流（严格尊重用户手动清晰度选择）
   useEffect(() => {
     const video = videoRef.current;
-    if (!useQuarkHdMp4 || !streamInfo?.hdMp4StreamUrl || !video) {
+    if (!activeDynamicMp4Url || !video) {
       setNativeResLabel(null);
       return;
     }
-    const targetSrc = streamInfo.hdMp4StreamUrl;
+    const targetSrc = activeDynamicMp4Url;
     hdMp4RetryRef.current = 0;
     setStreamError(null);
     setIsBuffering(true);
@@ -948,7 +989,7 @@ export const PlayerPage: React.FC = () => {
       video.removeEventListener('playing', onReady);
       video.removeEventListener('canplay', onReady);
     };
-  }, [useQuarkHdMp4, streamInfo?.hdMp4StreamUrl, attemptAutoPlay]);
+  }, [activeDynamicMp4Url, attemptAutoPlay]);
 
   const trackVideoPlayOnce = useCallback(
     (type: 'video_play' | 'share_open' = 'video_play') => {
@@ -1243,25 +1284,27 @@ export const PlayerPage: React.FC = () => {
     const v = videoRef.current;
     // 忽略 hls.destroy() 清空 src 或切换清晰度时的 MEDIA_ERR_ABORTED (code=1)，避免误触发降画质
     if (!v || !v.getAttribute('src') || v.error?.code === 1) return;
-    // 夸克高清原画 MP4 加载失败时，先原地重试一次，仍失败再回退至流畅 480P M3U8
-    if (useQuarkHdMp4) {
-      if (hdMp4RetryRef.current < 1 && streamInfo?.hdMp4StreamUrl) {
+    // 夸克高清原画 MP4 加载失败时，先原地重试一次；仅当存在低码率备选流时才回退
+    if (activeDynamicMp4Url) {
+      if (hdMp4RetryRef.current < 1) {
         hdMp4RetryRef.current += 1;
         const resumeAt = v.currentTime > 0.5 ? v.currentTime : latestTimeRef.current;
         if (resumeAt > 0.5) qualitySwitchTimeRef.current = resumeAt;
         if (isPlaying || wantPlayRef.current) wantPlayRef.current = true;
-        v.src = streamInfo.hdMp4StreamUrl;
+        v.src = activeDynamicMp4Url;
         v.load();
         return;
       }
-      const resumeAt = v.currentTime || latestTimeRef.current;
-      if (resumeAt > 0.5) qualitySwitchTimeRef.current = resumeAt;
-      if (isPlaying || wantPlayRef.current) wantPlayRef.current = true;
-      setQualityMode('auto');
-      setAutoQuality('M3U8_AUTO_480');
-      setAutoDowngraded(true);
-      showToast('夸克高清原画加载受限，已自动回退至 流畅 480P (M3U8) 续播');
-      return;
+      if (isHlsMode) {
+        const resumeAt = v.currentTime || latestTimeRef.current;
+        if (resumeAt > 0.5) qualitySwitchTimeRef.current = resumeAt;
+        if (isPlaying || wantPlayRef.current) wantPlayRef.current = true;
+        setQualityMode('auto');
+        setAutoQuality('M3U8_AUTO_360');
+        setAutoDowngraded(true);
+        showToast('夸克原画 MP4 加载受限，已自动回退至省流 HLS 续播');
+        return;
+      }
     }
     // If direct_url (e.g. OpenList 302 CDN) failed due to Referer/CORS, automatically fall back once to proxy stream!
     if (
@@ -1669,7 +1712,7 @@ export const PlayerPage: React.FC = () => {
               {useRealVideo ? (
                 <video
                   ref={videoRef}
-                  src={activeHlsPlayback ? undefined : useQuarkHdMp4 ? streamInfo!.hdMp4StreamUrl : effectiveVideoSrc || streamInfo!.streamUrl}
+                  src={activeHlsPlayback ? undefined : activeDynamicMp4Url || effectiveVideoSrc || streamInfo!.streamUrl}
                   poster={`/api/courses/${course.id}/episodes/${activeEpisode.id}/cover?size=poster&v=${encodeURIComponent(course.updatedAt)}`}
                   playsInline
                   onClick={togglePlay}
@@ -2047,14 +2090,14 @@ export const PlayerPage: React.FC = () => {
                   </div>
 
                   <div className="flex items-center gap-2">
-                    {(isHlsMode || useQuarkHdMp4) && (streamInfo?.provider === 'baidu' || streamInfo?.provider === 'quark') && (
+                    {(dynamicQualities.length > 0 || isHlsMode || useQuarkHdMp4) && (streamInfo?.provider === 'baidu' || streamInfo?.provider === 'quark') && (
                       <div className="relative">
                         <button
                           onClick={() => {
                             setQuestionPickerOpen(false);
                             setQualityMenuOpen((v) => !v);
                           }}
-                          title="切换视频画质（自动模式会在网络波动时自动降低画质）"
+                          title="切换视频画质（显示该视频实际可用分辨率）"
                           className={`inline-flex items-center gap-1 px-2 py-0.5 rounded transition-colors ${
                             autoDowngraded
                               ? 'bg-amber-500/30 text-amber-200 border border-amber-400/40'
@@ -2066,20 +2109,28 @@ export const PlayerPage: React.FC = () => {
                           }`}
                         >
                           <span>
-                            {qualityMode === 'auto'
-                              ? `自动·${QUALITY_META[activeQuality].short}`
-                              : useQuarkHdMp4
-                                ? `原画·${nativeResLabel || QUALITY_META[activeQuality].short}`
-                                : QUALITY_META[activeQuality].short}
+                            {selectedQualityOption
+                              ? qualityMode === 'auto'
+                                ? `自动·${selectedQualityOption.shortLabel}`
+                                : selectedQualityOption.shortLabel
+                              : qualityMode === 'auto'
+                                ? `自动·${QUALITY_META[activeQuality].short}`
+                                : streamInfo?.actualQuality &&
+                                    streamInfo.actualQuality !== activeQuality &&
+                                    streamInfo.actualQuality in QUALITY_META
+                                  ? `实际·${QUALITY_META[streamInfo.actualQuality as ConcreteQuality].short}`
+                                  : useQuarkHdMp4
+                                    ? `原画·${nativeResLabel || QUALITY_META[activeQuality].short}`
+                                    : QUALITY_META[activeQuality].short}
                           </span>
                         </button>
 
                         {qualityMenuOpen && (
-                          <div className="absolute right-0 bottom-full mb-2 z-40 w-56 rounded-xl bg-[#181B22]/95 border border-white/15 shadow-2xl backdrop-blur-md overflow-hidden text-left">
+                          <div className="absolute right-0 bottom-full mb-2 z-40 w-60 rounded-xl bg-[#181B22]/95 border border-white/15 shadow-2xl backdrop-blur-md overflow-hidden text-left">
                             <div className="px-3 py-2 border-b border-white/10 flex items-center justify-between text-[11px] text-slate-300">
                               <span className="font-semibold text-white">清晰度切换</span>
                               <span className="text-[10px] text-slate-400">
-                                {streamInfo?.provider === 'quark' && streamInfo?.hdMp4StreamUrl ? '高清走原画MP4' : '低画质更流畅'}
+                                {dynamicQualities.length > 0 ? '按本视频实际档位' : '低画质更流畅'}
                               </span>
                             </div>
                             <div className="p-1.5 space-y-0.5">
@@ -2094,45 +2145,66 @@ export const PlayerPage: React.FC = () => {
                                 <div className="min-w-0">
                                   <div className="text-xs">自动（弱网降画质）</div>
                                   <div className={`text-[10px] ${qualityMode === 'auto' ? 'text-white/85' : 'text-slate-400'}`}>
-                                    当前：{QUALITY_META[activeQuality].label}
+                                    当前：{selectedQualityOption ? selectedQualityOption.label : QUALITY_META[activeQuality].label}
                                   </div>
                                 </div>
                                 {qualityMode === 'auto' && <Check className="w-3.5 h-3.5 shrink-0" />}
                               </button>
-                              {(['M3U8_AUTO_1080', 'M3U8_AUTO_720', 'M3U8_AUTO_480', 'M3U8_AUTO_360'] as ConcreteQuality[]).map(
-                                (qKey) => {
-                                  const meta = QUALITY_META[qKey];
-                                  const selected = qualityMode === qKey;
-                                  const isQuarkHdOption =
-                                    streamInfo?.provider === 'quark' &&
-                                    Boolean(streamInfo?.hdMp4StreamUrl) &&
-                                    (qKey === 'M3U8_AUTO_1080' || qKey === 'M3U8_AUTO_720');
-                                  const descText = isQuarkHdOption
-                                    ? '夸克高清原画 MP4 · 清晰板书'
-                                    : streamInfo?.provider === 'quark' && streamInfo?.hdMp4StreamUrl
-                                      ? '省流低码率 M3U8 · 弱网流畅'
-                                      : meta.desc;
-                                  return (
-                                    <button
-                                      key={qKey}
-                                      onClick={() => handleSelectQuality(qKey)}
-                                      className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors flex items-center justify-between gap-2 ${
-                                        selected
-                                          ? 'bg-[#FB7299] text-white font-semibold'
-                                          : 'text-slate-200 hover:bg-white/10'
-                                      }`}
-                                    >
-                                      <div className="min-w-0">
-                                        <div className="text-xs">{meta.label}</div>
-                                        <div className={`text-[10px] ${selected ? 'text-white/85' : 'text-slate-400'}`}>
-                                          {descText}
+                              {dynamicQualities.length > 0
+                                ? dynamicQualities.map((opt) => {
+                                    const selected =
+                                      qualityMode !== 'auto' && selectedQualityOption?.id === opt.id;
+                                    const resText =
+                                      opt.width && opt.height ? `${opt.width}×${opt.height}` : opt.shortLabel;
+                                    const descText =
+                                      opt.format === 'mp4'
+                                        ? `${resText} · 原生 MP4 清晰板书`
+                                        : `${resText} · 省流 HLS · 弱网流畅`;
+                                    return (
+                                      <button
+                                        key={`${opt.id}-${opt.format}`}
+                                        onClick={() => handleSelectQuality(opt.id as ConcreteQuality)}
+                                        className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors flex items-center justify-between gap-2 ${
+                                          selected
+                                            ? 'bg-[#FB7299] text-white font-semibold'
+                                            : 'text-slate-200 hover:bg-white/10'
+                                        }`}
+                                      >
+                                        <div className="min-w-0">
+                                          <div className="text-xs">{opt.label}</div>
+                                          <div className={`text-[10px] ${selected ? 'text-white/85' : 'text-slate-400'}`}>
+                                            {descText}
+                                          </div>
                                         </div>
-                                      </div>
-                                      {selected && <Check className="w-3.5 h-3.5 shrink-0" />}
-                                    </button>
-                                  );
-                                }
-                              )}
+                                        {selected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                      </button>
+                                    );
+                                  })
+                                : (['M3U8_AUTO_1080', 'M3U8_AUTO_720', 'M3U8_AUTO_480', 'M3U8_AUTO_360'] as ConcreteQuality[]).map(
+                                    (qKey) => {
+                                      const meta = QUALITY_META[qKey];
+                                      const selected = qualityMode === qKey;
+                                      return (
+                                        <button
+                                          key={qKey}
+                                          onClick={() => handleSelectQuality(qKey)}
+                                          className={`w-full text-left px-2.5 py-1.5 rounded-lg transition-colors flex items-center justify-between gap-2 ${
+                                            selected
+                                              ? 'bg-[#FB7299] text-white font-semibold'
+                                              : 'text-slate-200 hover:bg-white/10'
+                                          }`}
+                                        >
+                                          <div className="min-w-0">
+                                            <div className="text-xs">{meta.label}</div>
+                                            <div className={`text-[10px] ${selected ? 'text-white/85' : 'text-slate-400'}`}>
+                                              {meta.desc}
+                                            </div>
+                                          </div>
+                                          {selected && <Check className="w-3.5 h-3.5 shrink-0" />}
+                                        </button>
+                                      );
+                                    }
+                                  )}
                             </div>
                           </div>
                         )}

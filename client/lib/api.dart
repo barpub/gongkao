@@ -266,6 +266,84 @@ class SiteApi extends ChangeNotifier {
   }
 }
 
+class QualityChoice {
+  const QualityChoice({
+    required this.id,
+    required this.qualityValue,
+    required this.label,
+    required this.shortLabel,
+    required this.format,
+    required this.url,
+  });
+
+  final String id, label, shortLabel, format, url;
+  final int qualityValue;
+}
+
+int qualityIdToInt(String id) => switch (id) {
+  'M3U8_AUTO_1080' => 1080,
+  'M3U8_AUTO_720' => 720,
+  'M3U8_AUTO_480' => 480,
+  _ => 360,
+};
+
+List<QualityChoice> streamQualities(Json stream) => [
+  for (final row in stream.rows('availableQualities'))
+    if (row.text('streamUrl').isNotEmpty)
+      QualityChoice(
+        id: row.text('id'),
+        qualityValue: qualityIdToInt(row.text('id')),
+        label: row.text('label', row.text('shortLabel', '原画')),
+        shortLabel: row.text('shortLabel', row.text('label', '原画')),
+        format: row.text('format', 'mp4'),
+        url: row.text('streamUrl'),
+      ),
+];
+
+({Uri uri, bool hls, String shortLabel}) resolvePlayback(
+  SiteApi api,
+  Json stream,
+  int quality, {
+  bool proxy = false,
+}) {
+  final options = streamQualities(stream);
+  if (options.isNotEmpty) {
+    QualityChoice? picked;
+    for (final opt in options) {
+      if (opt.qualityValue == quality) {
+        picked = opt;
+        break;
+      }
+    }
+    picked ??= quality >= 720
+        ? options.firstWhere(
+            (o) => o.format == 'mp4',
+            orElse: () => options.first,
+          )
+        : options.last;
+    return (
+      uri: api.link(picked.url),
+      hls: picked.format == 'hls',
+      shortLabel: picked.shortLabel,
+    );
+  }
+  if (quality >= 720 &&
+      stream.text('provider') == 'quark' &&
+      stream.text('hdMp4StreamUrl').isNotEmpty) {
+    return (
+      uri: api.link(stream.text('hdMp4StreamUrl')),
+      hls: false,
+      shortLabel: '原画',
+    );
+  }
+  final hls = stream.text('mode') == 'hls_m3u8';
+  return (
+    uri: playbackUri(api, stream, quality, proxy: proxy),
+    hls: hls,
+    shortLabel: '${quality}P',
+  );
+}
+
 Uri playbackUri(SiteApi api, Json stream, int quality, {bool proxy = false}) {
   final hls = stream.text('mode') == 'hls_m3u8';
   final fallback = stream.text('fallbackProxyStreamUrl');
